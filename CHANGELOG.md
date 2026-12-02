@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: on a system the host scan cannot read (anything but Linux with dpkg, rpm or apk, or macOS) every CVE could be reported as ruled out although no package had been read. The scan now stops with exit 3 and says what still works.
+- New in `posture`: ufw's default for incoming traffic is read without root; ports that containers publish beyond this machine are listed, with a warning that ufw rules usually do not block them; database, remote-desktop and similar ports open beyond this machine each get their own line; signals carry a next step.
+- Fixed in `posture`: on a Linux with no dpkg, rpm or apk database, programs and services are no longer flagged for belonging to no package; the report says ownership was not read.
+
 ## 1.1.4 — 2026-11-19
 
 - Changed: the identity list bundled in the release is refreshed to generation 35 (CISA catalogue as of 2026-11-18, 415 rows); the copy in 1.1.3 was generation 8 (2026-11-10). It is used only on a first run when namiq.io cannot be reached and nothing is cached, and it is verified like a download.

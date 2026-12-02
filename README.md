@@ -257,11 +257,12 @@ lattice-scan posture --format json      # or --json FILE (mode 0600): the full r
 | Host firewall: ufw, firewalld, nftables, iptables (rules need root) | yes | yes |
 | SSH server settings from `sshd_config` and `sshd_config.d` (first value wins, `Include` followed, OpenSSH defaults) | yes | yes |
 | Running services and whether a package owns each program | yes | yes |
+| Ports that containers publish (`docker ps`), and database, remote-desktop and similar ports open beyond this machine; most signals say a next step | yes | yes |
 | Every readable process: program in a temporary folder, deleted while running, memory only, or owned by no package; outbound connections of those | no | yes |
 | Programs replaced by a package update after they started (they still run the old version) | no | yes |
 | `ld.so.preload`, accounts other than root with user id 0, cron and setuid files no package owns | no | yes |
 
-Command line arguments are never recorded (they carry passwords). Programs in containers, snaps and flatpaks are attributed to those. Package ownership is read for dpkg, apk and rpm. Windows and macOS are not covered. A process that hides from the user it runs as is out of reach of any tool that runs as that user: this is a first look, not monitoring.
+Command line arguments are never recorded (they carry passwords). Programs in containers, snaps and flatpaks are attributed to those. Package ownership is read for dpkg, apk and rpm; without one of them nothing is judged by ownership. Windows and macOS are not covered. A process that hides from the user it runs as is out of reach of any tool that runs as that user: this is a first look, not monitoring.
 
 ## What leaves the machine
 

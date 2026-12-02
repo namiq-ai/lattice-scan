@@ -1484,6 +1484,20 @@ MACOS_STOP = ("This computer runs macOS. This part of the host scan (--discover 
               "These work on a Mac: lattice-scan --cve CVE-..., recent, enrich, and project <folder>. They check macOS itself, its apps and Homebrew.")
 
 
+STILL_WORKS = "These work here: lattice-scan project <folder> (checks what a project declares) and enrich (is an id in CISA's list)."
+
+
+def stop_unsupported(why: str) -> None:
+    """Where the host cannot be read, every comparison would say 'ruled out', which a reader takes as 'safe'. Say so and stop (exit 3)."""
+    print(f"{why} The host scan would report nothing, and that would not mean safe.\n{STILL_WORKS}", file=sys.stderr)
+    raise SystemExit(3)
+
+
+def stop_unsupported_system() -> None:
+    if not sys.platform.startswith(("linux", "darwin")):
+        stop_unsupported(f"lattice-scan cannot read the software on this system ({sys.platform}) yet.")
+
+
 def stop_on_macos() -> None:
     """A Mac has none of the Linux sources the host scan reads, so every host comparison would say 'no match', which a reader takes as 'safe'. Stop instead (exit 3)."""
     if sys.platform == "darwin":
@@ -1533,6 +1547,7 @@ def inventory() -> dict:
     if sys.platform == "darwin":
         from . import macos
         return macos_inventory(macos)
+    stop_unsupported_system()
     pk: dict[str, str] = {}
     srcs: dict[str, str] = {}   # binary -> source package where they differ (package_sources says why); stays in the local inventory
     manager = "dpkg"
@@ -1565,6 +1580,8 @@ def inventory() -> dict:
         except OSError:
             pass
     progress(f"[host] packages: {len(pk)} installed ({manager if pk else 'no package manager found'})")
+    if not pk:
+        stop_unsupported("No installed package could be read: lattice-scan reads dpkg, rpm and apk, and none of them answered.")
     python = {}
     if env("PYTHON") in ("1", "true", "yes"):
         python = pyenv.collect([x for x in env("PYTHON_PATHS").split(os.pathsep) if x])
