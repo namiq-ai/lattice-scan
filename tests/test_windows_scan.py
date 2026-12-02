@@ -148,13 +148,39 @@ class FoundInReview(unittest.TestCase):
             e = {"cve": "x", "vendor": "Microsoft", "product": product}
             self.assertTrue(cli.candidate(dict(e), inv) or cli.not_checked(e, inv), product)
 
+    def test_a_name_match_never_clears(self):
+        inv = w.collect(Reg(apps=[("Microsoft Visual Studio 2019 Tools for Unity", "4.0.0")]))
+        e = entry("Microsoft", ".NET Framework", [rng("microsoft/visual_studio_2019", "16.9", start_including="16.0")])
+        self.assertNotEqual(w.check(e, inv)["verdict"], "outside-range")
+        inv = w.collect(Reg(apps=[("Adobe Reader XI", "11.0.05"), ("Foxit Reader", "12.1.0")]))
+        self.assertEqual(w.check(entry("Adobe", "Reader", [rng("adobe/reader", "11.0.8")]), inv)["verdict"], "in-range")
+
+    def test_an_installed_product_without_a_range_keeps_it_open(self):
+        inv = w.collect(Reg(apps=[("Google Chrome", "158.0.0.1"), ("Mozilla Thunderbird", "102.1.0")]))
+        e = entry("Google", "Chromium", [rng("google/chrome", "116.0.0.0")])
+        e["affected"].append("mozilla/thunderbird")
+        self.assertEqual(w.check(e, inv)["verdict"], "undetermined")
+
+    def test_name_rules_judge_every_copy_and_do_not_clear(self):
+        inv = {**w.collect(Reg(apps=[("TeamViewer", "11.0.1"), ("TeamViewer", "15.0.1")])), "hash": "h"}
+        for end, want in (("15.8", "in-range"), ("15.0", "undetermined")):
+            e = self.full(entry("TeamViewer", "TeamViewer", [rng("teamviewer/teamviewer_desktop", end, start_including="15.0" if end == "15.8" else "14.0")]))
+            m = cli.candidate(e, inv)
+            self.assertEqual(cli.impact(e, inv, m[1], m[2])["versionCheck"]["verdict"], want, end)
+
+    def test_programs_read_in_part_are_no_inventory(self):
+        class Refused(Reg):
+            def subkeys(self, hive, path):
+                raise PermissionError("denied")
+        self.assertEqual(w.collect(Refused()), {})
+
     def test_no_program_list_is_no_inventory(self):
         r = Reg()
         r.keys = []
         self.assertEqual(w.collect(r), {})
 
     def test_report_and_exposed_stop_on_windows(self):
-        for argv in (["--report"], ["--discover", "--report"], ["recent", "--exposed"], ["--cve", "CVE-2026-0001", "--fail-on", "exposed"]):
+        for argv in (["--report"], ["--discover", "--report"], ["recent", "--exposed"], ["--cve", "CVE-2026-0001", "--fail-on", "exposed"], ["project", ".", "--report"]):
             err = io.StringIO()
             with mock.patch.object(sys, "argv", ["lattice-scan", *argv]), mock.patch.object(sys, "platform", "win32"), redirect_stderr(err), self.assertRaises(SystemExit) as e:
                 cli._main()

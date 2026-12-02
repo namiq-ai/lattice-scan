@@ -2291,7 +2291,11 @@ def impact(entry: dict, inv: dict, installed: list[str], vers: list[str]) -> dic
     if inv.get("family") == "windows" and windows_reader.parts(entry, inv):
         vc = windows_reader.check(entry, inv)
     else:
+        if inv.get("family") == "windows":   # every copy of each matched program, and a name match alone never clears the CVE
+            vers = vers + [v for n, all_ in (inv.get("copies") or {}).items() if any(s.startswith(n + " ") for s in installed) for v in all_ if v not in vers]
         vc = mac_version_check(entry, inv) if inv.get("family") == "macos" and macos_reader.apple_parts(entry, inv) else version_check(entry, vers)
+        if inv.get("family") == "windows" and vc["verdict"] == "outside-range":
+            vc = {"verdict": "undetermined", "why": vc["why"] + "; matched by name only, so this is not shown as fixed"}
     if entry.get("matchBasis") == "lead":   # candidate() kept a name match the identity list does not support: no range is compared
         vc = {"verdict": "lead", "why": "the installed package only shares a name with the product; the identity list names other packages for this CVE, so its version says nothing"}
     out = {"installed": installed, "nvdAlsoNames": nvd[:5], "versionCheck": vc,
@@ -3665,9 +3669,13 @@ def cmd_recent(a) -> int:
             rows.append([r["id"], *feed_cells(r), "unmatch", "no package, snap, image or kernel matches (not sent to Lattice)"])
             details.append(feed_detail(r, "exploited", inv))
     watch = 0
+    crit_unplaced = 0
     if not a.no_critical:
         for r in feed["critical"]:
-            m = candidate({"cve": r["id"], "vendor": r.get("vendor", ""), "product": r.get("product", "")}, inv)
+            entry = {"cve": r["id"], "vendor": r.get("vendor", ""), "product": r.get("product", "")}
+            m = candidate(entry, inv)
+            if not m and inv.get("family") == "windows" and not_checked(entry, inv):
+                crit_unplaced += 1
             if m:
                 watch += 1
                 rows.append([r["id"], "no", cvss_cell(r.get("cvss")), "-", "-", "-", f"{r.get('vendor', '')} {r.get('product', '')}".strip() or "-", "WATCH",
@@ -3689,7 +3697,7 @@ def cmd_recent(a) -> int:
     head = (f"recent {TODAY} ({getattr(a, 'window_name', None) or a.period}, {feed['from'] or '?'} to {feed['to'] or '?'}): {len(feed['exploited'])} exploited and {len(feed['critical'])} critical CVEs read from namiq.io "
             f"(as of {feed['asOf'] or '?'}). Checked against this host's software: exploited {considered - len(look) - len(unread) - len(unchecked)} ruled out, {len(look) + len(unread)} may match"
             + (f", {len(unchecked)} not checked (no word to compare)" if unchecked else "") + "; "
-            + (f"critical {crit - watch} ruled out, {watch} may match" if not a.no_critical else "critical not checked (--no-critical)") + ".")
+            + (f"critical {crit - watch - crit_unplaced} ruled out, {watch} may match" + (f", {crit_unplaced} not checked" if crit_unplaced else "") if not a.no_critical else "critical not checked (--no-critical)") + ".")
     if unread:
         head += f" {len(unread)} may match but were not read (--max-read {cap}); they are listed as skipped."
     if look:
@@ -4679,7 +4687,7 @@ def _main() -> int:
     KEEP = a.keep or env("KEEP") == "1"
     # OCO-5837: progress goes to stderr and is on by default; --quiet or LATTICE_SCAN_PROGRESS=0 turns it off. stdout is never touched.
     PROGRESS = not getattr(a, "quiet", False) and (getattr(a, "progress", False) or env("PROGRESS") != "0")
-    if a.c != "project" and (getattr(a, "report", False) or getattr(a, "exposed", False) or getattr(a, "fail_on", "never") == "exposed"):
+    if getattr(a, "report", False) or a.c != "project" and (getattr(a, "exposed", False) or getattr(a, "fail_on", "never") == "exposed"):
         stop_on_windows()   # no report yet, and listeners are not joined to programs there: "not exposed" would be a claim nothing was read for
     if a.c is None and not (a.cve or a.cve_file or a.discover or (a.refresh and a.inventory)):
         # Nothing asked for: do what a person or an agent with no CVE id wants, the daily list (lattice-scan recent --daily). Daily, not weekly: the weekly list is

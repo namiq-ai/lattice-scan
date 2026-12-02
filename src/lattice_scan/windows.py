@@ -64,9 +64,9 @@ class Registry:
             with self._open(hive, path) as k:
                 for i in range(self.w.QueryInfoKey(k)[0]):
                     out.append(self.w.EnumKey(k, i))
-        except OSError:
+        except FileNotFoundError:
             pass
-        return out
+        return out   # any other failure goes up: a list read in part would rule out what it missed
 
 
 def text(v) -> str:
@@ -159,12 +159,17 @@ def collect(reg=None, progress=lambda s: None) -> dict:
     if not osr:
         return {}
     copies: dict[str, list[str]] = {}
-    apps, unread = read_apps(reg, copies)
+    try:
+        apps, unread = read_apps(reg, copies)
+    except OSError:
+        return {}
     if not apps:
         return {}   # every PC lists some program: an empty list means the keys were not read, and would rule everything out
     defender, office = read_defender(reg), read_office(reg)
     if not office:   # an MSI or volume-licence Office has no Click-to-Run key: its entry among the installed programs says it is here
-        office = next((v for n, v in sorted(apps.items()) if re.match(r"microsoft (office|word|excel|outlook|powerpoint)\b", n)), "")
+        found = sorted((not re.match(r"microsoft office (professional|standard|home|enterprise|ultimate|small business|ltsc|\d{4})", n), n)
+                       for n in apps if re.match(r"microsoft (office|word|excel|outlook|powerpoint)\b", n))   # the suite before its helpers
+        office = apps[found[0][1]] if found else ""
     if office:
         apps["microsoft office"] = office
     if "engine" in defender or "platform" in defender:
@@ -228,7 +233,7 @@ def parts(entry: dict, inv: dict) -> list[dict]:
     for name, nvd, cisa in (("mozilla firefox", ("mozilla/firefox",), "firefox"), ("mozilla firefox esr", ("mozilla/firefox_esr", "mozilla/firefox"), "firefox"),
                             ("winrar", ("rarlab/winrar",), "winrar"), ("7-zip", ("7-zip/7-zip",), "7-zip"),
                             ("notepad++", ("notepad-plus-plus/notepad++",), "notepad++"),
-                            ("adobe acrobat reader", ("adobe/acrobat_reader_dc", "adobe/acrobat_reader"), "reader"), ("adobe acrobat", ("adobe/acrobat_dc", "adobe/acrobat"), "acrobat")):
+                            ("adobe acrobat reader", ("adobe/acrobat_reader_dc", "adobe/acrobat_reader", "adobe/reader"), "reader"), ("adobe acrobat", ("adobe/acrobat_dc", "adobe/acrobat"), "acrobat")):
         if name not in pk:
             continue
         mine = [s for s in nvd if s in slugs]
@@ -237,21 +242,22 @@ def parts(entry: dict, inv: dict) -> list[dict]:
                 use = mine
                 if name.startswith("adobe") and re.fullmatch(r"\d+\.\d+\.3\d{4}", v):   # the classic (2020, 2024) track: its builds start with 3
                     use = [s for s in mine if s in ("adobe/acrobat", "adobe/acrobat_reader")]
-                elif name.startswith("adobe"):
+                elif name.startswith("adobe") and (numbers(v) or (0,))[0] >= 15:
                     use = [s for s in mine if s.endswith("_dc")]
                 add(f"{name} {v}", v, [r for s in use for r in ranges.get(s, [])], "app")
     # any other installed program NVD names for this CVE: without it, one fixed browser would answer for a mail client or viewer that carries the same flaw
     known = ("google chrome", "microsoft edge", "microsoft office", "microsoft defender", "mozilla firefox", "mozilla firefox esr", "winrar", "7-zip", "notepad++",
              "adobe acrobat", "adobe acrobat reader")
-    for slug, rs in sorted(ranges.items()):
+    for slug in sorted(slugs):
         vendor_slug, _, phrase = slug.partition("/")
         phrase = phrase.replace("_", " ")
         if len(phrase) < 4 or _is_os_name(slug.partition("/")[2]) or slug == "google/chrome" or vendor_slug == "microsoft" and phrase in ("office", "word", "excel", "outlook", "powerpoint"):
             continue
+        rs = ranges.get(slug, [])
         for name in sorted(pk):
             if name not in known and re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", name):
                 for v in copies(name):
-                    add(f"{name} {v}", v, rs, "app")
+                    add(f"{name} {v}", v, rs, "other")
     return out
 
 
@@ -295,6 +301,8 @@ def judge(part: dict) -> dict:
         return {"verdict": "in-range", "why": f"{part['label']} is inside {shown}{note}"}
     if any(x is None for x in res):
         return {"verdict": "undetermined", "why": f"{part['label']}: a range could not be compared ({shown})"}
+    if part["kind"] == "other":   # found by the product's words alone: an add-on or another maker's program can carry them, so it never clears the CVE
+        return {"verdict": "undetermined", "why": f"{part['label']} is outside {shown}, but it was matched by name only and may not be the product the range is about"}
     if part["kind"] == "office":   # Click-to-Run and installer editions are numbered apart, and NVD often ranges only one of them
         return {"verdict": "undetermined", "why": f"{part['label']} is outside {shown}, but these ranges may be for another kind of Office: compare File > Account with Microsoft's advisory"}
     return {"verdict": "outside-range", "why": f"{part['label']} is outside {shown}"}
