@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 NamiQ LLC
+"""What a Windows PC exposes: remote desktop, firewall profiles, listening ports, Defender real-time protection, SMB 1 and a pending restart. Read only.
+
+Settings come from the registry. Listening sockets come from netstat and program names from tasklist, both run by their full path in System32: a bare name would
+let a file in the current folder run in their place. What cannot be read is listed under NOT READ and is never turned into an all-clear."""
+from __future__ import annotations
+
+import csv
+import io
+import ntpath
+import os
+import subprocess
+
+from . import posture, windows
+from .windows import HKLM
+
+FIREWALL = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
+FIREWALL_POLICY = r"SOFTWARE\Policies\Microsoft\WindowsFirewall"
+PROFILES = (("domain", "DomainProfile", "DomainProfile"), ("private", "StandardProfile", "StandardProfile"), ("public", "PublicProfile", "PublicProfile"))
+TS = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
+TS_POLICY = r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+REALTIME = r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection"
+REALTIME_POLICY = r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection"
+SMB = r"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters"
+
+
+def system32(name: str) -> str | None:
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return ntpath.join(root, "System32", name) if ntpath.isabs(root) else None
+
+
+def run(cmd: list[str], timeout: int = 60) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, ""
+    return p.returncode, p.stdout
+
+
+def split_address(a: str) -> tuple[str, int] | None:
+    host, _, port = a.rpartition(":")
+    host = host.strip("[]").split("%")[0]
+    return (host, int(port)) if host and port.isdigit() else None
+
+
+def parse_netstat(text: str) -> list[dict]:
+    """Listening TCP and bound UDP sockets from `netstat -ano`. The state word is translated on some systems, so a listener is told by its empty far end."""
+    rows, seen = [], set()
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 4 or f[0] not in ("TCP", "UDP") or not f[-1].isdigit():
+            continue
+        if f[0] == "TCP" and f[2] not in ("0.0.0.0:0", "[::]:0"):
+            continue
+        local = split_address(f[1])
+        if not local:
+            continue
+        try:
+            bind = posture.bind_class(local[0])
+        except ValueError:
+            continue
+        key = (f[0].lower(), local[0], local[1])
+        if key not in seen:
+            seen.add(key)
+            rows.append({"proto": f[0].lower(), "addr": local[0], "port": local[1], "bind": bind, "pid": int(f[-1]), "package": None, "where": ""})
+    return sorted(rows, key=lambda r: (r["bind"] != "all interfaces", r["port"], r["proto"]))
+
+
+def parse_tasklist(text: str) -> dict[int, str]:
+    return {int(r[1]): r[0] for r in csv.reader(io.StringIO(text)) if len(r) > 1 and r[1].isdigit()}
+
+
+def setting(reg, policy_path: str, path: str, name: str) -> tuple[int | None, bool]:
+    """(value, read). A group policy wins over the local setting."""
+    v = reg.value(HKLM, policy_path, name)
+    if isinstance(v, int):
+        return v, True
+    v = reg.value(HKLM, path, name)
+    return (v, True) if isinstance(v, int) else (None, False)
+
+
+def collect(reg=None, runner=run, progress=lambda s: None) -> dict:
+    reg = reg or windows.Registry()
+    unread: list[str] = []
+    obs: list[dict] = []
+
+    def add(level: str, topic: str, text: str, nxt: str) -> None:
+        obs.append({"level": level, "topic": topic, "text": text, "code": "", "next": nxt})
+
+    managers = []
+    for label, key, policy in PROFILES:
+        v, read = setting(reg, f"{FIREWALL_POLICY}\\{policy}", f"{FIREWALL}\\{key}", "EnableFirewall")
+        managers.append({"name": f"Windows Firewall, {label} network", "enabled": bool(v) if read else None})
+        if not read:
+            unread.append(f"the firewall setting for {label} networks")
+    off = [m["name"].split(", ")[1] for m in managers if m["enabled"] is False]
+    if off:
+        add("attention", "firewall", f"Windows Firewall is off for: {', '.join(off)}. (Another security product may have its own firewall.)",
+            "Open Windows Security > Firewall & network protection and turn it on.")
+    ports: list[dict] = []
+    netstat, tasklist = system32("netstat.exe"), system32("tasklist.exe")
+    rc, text = runner([netstat, "-ano"]) if netstat else (-1, "")
+    ports_read = rc == 0
+    if ports_read:
+        ports = parse_netstat(text)
+        rc, listing = runner([tasklist, "/fo", "csv", "/nh"])
+        names = parse_tasklist(listing) if rc == 0 else {}
+        for p in ports:
+            p["process"] = names.get(p["pid"], "")
+        if not names:
+            unread.append("the names of the programs behind the ports")
+    else:
+        unread.append("listening ports (netstat did not run)")
+    fw_open = bool(off) or any(m["enabled"] is None for m in managers)
+
+    deny, read = setting(reg, TS_POLICY, TS, "fDenyTSConnections")
+    rdp = None if not read else deny == 0
+    if rdp is None:
+        unread.append("whether Remote Desktop is enabled")
+    elif rdp:
+        nla, got = setting(reg, TS_POLICY, TS + r"\WinStations\RDP-Tcp", "UserAuthentication")
+        if got and nla == 0:
+            add("attention", "remote desktop", "Remote Desktop is on and does not require sign-in before a connection is set up (Network Level Authentication is off).",
+                "Settings > System > Remote Desktop: require Network Level Authentication, or turn Remote Desktop off.")
+        else:
+            add("note", "remote desktop", "Remote Desktop is on" + ("." if got else "; whether it requires sign-in first could not be read.") + " It is a common way in when reachable from the internet.",
+                "If you do not use it, turn it off in Settings > System > Remote Desktop. Never forward its port on your router.")
+    v, read = setting(reg, REALTIME_POLICY, REALTIME, "DisableRealtimeMonitoring")
+    if read and v == 1:
+        realtime = "off"
+        add("attention", "defender", "Microsoft Defender real-time protection is turned off. (That is expected when another antivirus product is in use.)",
+            "If you have no other antivirus, turn it on in Windows Security > Virus & threat protection.")
+    else:
+        realtime = "on" if read else "unknown"
+        if not read:
+            unread.append("whether Defender real-time protection is on (no setting says so; check Windows Security)")
+    smb, read = setting(reg, SMB, SMB, "SMB1")
+    if read and smb == 1:
+        add("attention", "smb", "The old SMB 1 file-sharing protocol is switched on for this PC.", "Turn off 'SMB 1.0/CIFS File Sharing Support' in Windows Features.")
+    wide = {p["port"] for p in ports if p["proto"] == "tcp" and p["bind"] == "all interfaces"}
+    for port in sorted(wide & set(posture.SENSITIVE_PORTS)):
+        add("attention" if off else "note", "ports", f"tcp/{port} ({posture.SENSITIVE_PORTS[port]}, judged by the port number) listens on all interfaces"
+            + ("." if fw_open else "; the firewall is on and may limit who connects."), "If no other computer needs it, turn the feature off or block the port in the firewall.")
+    restart = windows.reboot_pending(reg)
+    if restart:
+        add("attention", "updates", "A restart is pending: installed updates may not protect this PC until then.", "Restart the PC.")
+    unread.append("processes and startup entries (there is no deep scan on Windows yet)")
+    progress(f"[posture] {len(ports)} listening sockets read")
+    return posture.scrub({"platform": "windows", "scope": "user", "level": "quick", "ports": ports, "portsRead": ports_read,
+                          "firewall": {"readable": True, "managers": managers}, "remoteDesktop": rdp, "defenderRealtime": realtime, "restartPending": restart,
+                          "ssh": {"installed": False, "settings": {}}, "services": {"available": False, "units": []}, "observations": obs, "unreadable": unread})
+
+
+def render(d: dict) -> str:
+    L = ["posture (Windows, quick; read only, nothing is sent anywhere)", ""]
+    ports = d["ports"]
+    wide = [p for p in ports if p["bind"] == "all interfaces" and not (p["proto"] == "udp" and p["port"] >= 49152)]
+    if d["portsRead"]:
+        L.append(f"LISTENING PORTS  {len(ports)} sockets; on all interfaces:")
+        L.append(f"  {'PROTO':<5} {'PORT':<6} PROGRAM")
+        shown = sorted({(p["proto"], p["port"], p.get("process") or "(name not read)") for p in wide}, key=lambda x: (x[1], x[0]))
+        L += [f"  {a:<5} {b:<6} {c}" for a, b, c in shown[:40]]
+        if len(shown) > 40:
+            L.append(f"  ... {len(shown) - 40} more (--format json lists all)")
+    else:
+        L.append("LISTENING PORTS  not read")
+    L += ["", "FIREWALL"]
+    L += [f"  {m['name']}: " + ("on" if m["enabled"] else "off" if m["enabled"] is False else "not read") for m in d["firewall"]["managers"]]
+    word = {True: "on", False: "off", None: "not read"}
+    L += ["", f"REMOTE DESKTOP  {word[d['remoteDesktop']]}", f"DEFENDER REAL-TIME PROTECTION  {d['defenderRealtime']}",
+          f"RESTART PENDING  {'yes' if d['restartPending'] else 'no sign of one'}", "", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
+    if not d["observations"]:
+        L.append("  nothing stood out in what could be read")
+    for o in d["observations"]:
+        L += [f"  [{o['level']}] {o['topic']}: {o['text']}", f"      next: {o['next']}"]
+    L += ["", "NOT READ: " + "; ".join(d["unreadable"]) + "."]
+    return "\n".join(L)

@@ -831,6 +831,7 @@ class Lattice:
 
 from lattice_scan import report  # noqa: E402
 from lattice_scan import macos as macos_reader  # noqa: E402
+from lattice_scan import windows as windows_reader  # noqa: E402
 from lattice_scan import lattice_version as lv  # noqa: E402   # the one implementation of versions, ranges, product ids and the verdict ladder
 from lattice_scan import lattice_identity as li  # noqa: E402   # the identity join: an installed package meets a CVE through its package identity
 from lattice_scan import identities as identity_list  # noqa: E402   # the signed list of package identities per exploited CVE
@@ -1498,6 +1499,24 @@ def stop_unsupported_system() -> None:
         stop_unsupported(f"lattice-scan cannot read the software on this system ({sys.platform}) yet.")
 
 
+WINDOWS_STOP = ("This computer runs Windows. This part (--discover --all, --report, posture --attack, inventory --share) cannot read Windows yet, so it would report nothing, and that would not mean safe.\n"
+                "These work on Windows: lattice-scan --cve CVE-..., recent, posture, enrich, and project <folder>.")
+
+
+def stop_on_windows() -> None:
+    if sys.platform == "win32":
+        print(WINDOWS_STOP, file=sys.stderr)
+        raise SystemExit(3)
+
+
+def windows_inventory() -> dict:
+    inv = windows_reader.collect(progress=progress)
+    if not inv:
+        stop_unsupported("The Windows version could not be read from the registry.")
+    inv["hash"] = hashlib.sha256(json.dumps({k: inv[k] for k in ("packages", "os", "defender")}, sort_keys=True).encode()).hexdigest()[:12]
+    return inv
+
+
 def stop_on_macos() -> None:
     """A Mac has none of the Linux sources the host scan reads, so every host comparison would say 'no match', which a reader takes as 'safe'. Stop instead (exit 3)."""
     if sys.platform == "darwin":
@@ -1547,6 +1566,8 @@ def inventory() -> dict:
     if sys.platform == "darwin":
         from . import macos
         return macos_inventory(macos)
+    if sys.platform == "win32":
+        return windows_inventory()
     stop_unsupported_system()
     pk: dict[str, str] = {}
     srcs: dict[str, str] = {}   # binary -> source package where they differ (package_sources says why); stays in the local inventory
@@ -1706,7 +1727,7 @@ def identity_match(entry: dict, inv: dict):
     """
     st = IDENTITY or {}
     row = (st.get("rows") or {}).get(entry.get("cve", ""))
-    if row is None or inv.get("family") == "macos" or inv.get("os") == "project manifests":
+    if row is None or inv.get("family") in ("macos", "windows") or inv.get("os") == "project manifests":
         return None
     arts = identity_artefacts(inv)
     joins = li.join(arts, [row], st.get("aliases") or {})
@@ -1948,6 +1969,10 @@ def name_candidate(entry: dict, inv: dict) -> tuple[str, list[str], list[str]] |
         parts = macos.apple_parts(entry, inv)   # NVD files this CVE under apple/macos (the system) or apple/<an installed app>
         if parts:
             return "NVD names " + ", ".join(f"apple/{p['name']}" for p in parts) + " for this CVE", [p["label"] for p in parts], [p["version"] for p in parts]
+    if inv.get("family") == "windows":
+        found = windows_reader.parts(entry, inv)   # Windows itself, Defender, Office and the programs NVD (or, in the recent list, CISA) names
+        if found:
+            return "this CVE names " + ", ".join(p["label"] for p in found), [p["label"] for p in found], [p["version"] for p in found]
     if (vendor == "linux" and product == "kernel" or "linux kernel" in product) and inv.get("family") != "macos" and inv.get("kernel"):
         # a Mac's Darwin number is not a Linux kernel number; an inventory with no kernel version (an imported one) has no running kernel to match
         return f"kernel in use is {inv['kernel']}", [f"kernel {inv['kernel']}"], [inv["kernel"]]
@@ -2197,7 +2222,7 @@ def posture_data() -> dict | None:
         fixed = env("POSTURE")
         if fixed:
             data = json.loads(Path(fixed).read_text())
-        else:
+        elif sys.platform != "win32":   # on Windows listeners are not joined to programs by name, so a label would wrongly read "no listener"
             from . import posture
             progress("[posture] reading listeners and services for the exposure labels (read only, nothing is sent)")
             data = posture.collect()
@@ -2255,7 +2280,10 @@ def impact(entry: dict, inv: dict, installed: list[str], vers: list[str]) -> dic
         w = words(prod)
         if w and all(x in have for x in w):
             nvd.append(slug)
-    vc = mac_version_check(entry, inv) if inv.get("family") == "macos" and macos_reader.apple_parts(entry, inv) else version_check(entry, vers)
+    if inv.get("family") == "windows" and windows_reader.parts(entry, inv):
+        vc = windows_reader.check(entry, inv)
+    else:
+        vc = mac_version_check(entry, inv) if inv.get("family") == "macos" and macos_reader.apple_parts(entry, inv) else version_check(entry, vers)
     if entry.get("matchBasis") == "lead":   # candidate() kept a name match the identity list does not support: no range is compared
         vc = {"verdict": "lead", "why": "the installed package only shares a name with the product; the identity list names other packages for this CVE, so its version says nothing"}
     out = {"installed": installed, "nvdAlsoNames": nvd[:5], "versionCheck": vc,
@@ -3558,6 +3586,7 @@ def cmd_share(a) -> int:
     --no-feed, one request for namiq.io's public list, which carries no host data. The block goes to stdout alone; the guidance goes to stderr."""
     from . import posture, share
     stop_on_macos()
+    stop_on_windows()
     private_dir()
     inv = inventory()
     ports: list[dict] = []
@@ -3969,6 +3998,8 @@ def receipt(inv: dict, rows: list, read: int, impacts: dict | None = None) -> di
         not_covered.append("Python packages installed by pip, uv or conda (add --python)")
     if "nodeGlobal" not in inv:
         not_covered.append("Node packages installed globally (add --node)")
+    if inv.get("family") == "windows":
+        not_covered = [not_covered[0], windows_reader.NOT_READ, "Microsoft server products, container images, and Python or Node packages", "network devices"]
     if inv.get("bundledNode"):
         by_source["bundledRuntimes"] = len(inv["bundledNode"])
     reasons: dict = {}
@@ -4123,10 +4154,36 @@ def feature_withdrawn(which: str) -> int:
     return 2
 
 
+def windows_posture_command(a) -> int:
+    from lattice_scan import posture, windows_posture
+    if getattr(a, "attack", False):
+        stop_on_windows()
+    if getattr(a, "posture_deep", False) or getattr(a, "deep", False):
+        progress("[posture] there is no deep scan on Windows yet: running the quick one")
+    d = windows_posture.collect(progress=progress)
+    progress(f"[posture] done: {len(d['ports'])} listening sockets, {len(d['observations'])} signals for a person to read")
+    text = posture.dump(d)
+    if a.json:
+        try:
+            write_private(Path(a.json), text)
+        except OSError as err:
+            print(f"cannot write {a.json}: {err}", file=sys.stderr)
+            return 2
+    print(text if a.format == "json" else windows_posture.render(d))
+    if getattr(a, "since", None) == "last" and a.format != "json" and d["portsRead"]:
+        private_dir()
+        snapshot_report(d, "posture")
+    return 0
+
+
 def cmd_posture(a) -> int:
     """What this host exposes and runs: listening ports, firewall, SSH settings, services and (--deep) processes no package owns. Read only; nothing is sent anywhere."""
     from lattice_scan import posture
     stop_on_macos()
+    if sys.platform == "win32":
+        return windows_posture_command(a)
+    if not sys.platform.startswith("linux"):
+        stop_unsupported(f"posture cannot read this system ({sys.platform}) yet.")
     deep = getattr(a, "posture_deep", False) or getattr(a, "deep", False)
     who = "root" if os.geteuid() == 0 else f"a normal user (uid {os.geteuid()})"
     progress(f"[posture] {'deep' if deep else 'quick'} scan as {who}: ports, firewall, ssh, services" + (", processes, persistence points" if deep else "")
@@ -4618,6 +4675,8 @@ def _main() -> int:
         a.c, a.period, a.no_critical = "recent", WINDOW_TO_PERIOD.get(a.period or "weekly", "weekly"), False
         progress("[discover] no command and no CVE id given: running lattice-scan --discover --weekly")
         return structured(a, cmd_recent)
+    if a.c is None and a.discover and getattr(a, "all_index", False):
+        stop_on_windows()
     if a.c is None and a.discover and getattr(a, "all_index", False) and not (a.cve or a.cve_file):
         return structured(a, cmd_all)
     if a.c is None and a.discover and not (a.cve or a.cve_file):
@@ -4627,6 +4686,8 @@ def _main() -> int:
         return structured(a, cmd_recent)
     if a.c == "project" and getattr(a, "all_index", False):
         return feature_withdrawn("project-all")
+    if getattr(a, "report", False) and a.c != "project":
+        stop_on_windows()
     if a.c == "project": return cmd_project(a)
     if a.c == "recent": return structured(a, cmd_recent)
     if a.c == "posture": return cmd_posture(a)
@@ -4660,6 +4721,10 @@ RUN_COMMAND = "scan"
 
 def main() -> int:
     """Run the command, then (if it read anything and the person has not turned it off) report that a scan ran. See report_body for the whole content."""
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):   # an old console code page must not end a scan on a character it cannot print
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="replace")
     rc = 2
     try:
         rc = _main()

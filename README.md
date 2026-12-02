@@ -14,7 +14,10 @@ Standard library only: no runtime dependency. Python 3.9 or newer. [Self-audit](
 pipx install lattice-scan                    # or: pip install lattice-scan
 ```
 
-**Platforms.** Linux (Debian and Ubuntu are tested) and macOS 12 and later. On a Mac the tool reads the operating system version, the apps in /Applications and
+**Platforms.** Linux (Debian and Ubuntu are tested), macOS 12 and later, and, newly, Windows. On Windows the tool reads the Windows build, Microsoft Defender, Click-to-Run
+Office and the installed programs from the registry, and `posture` reports remote desktop, the firewall, listening ports, Defender and a pending restart (`netstat` and `tasklist`
+are the only programs it runs). `--discover --all`, `--report`, `posture --attack`, `inventory --share` and container images are not read on Windows yet. Windows support
+has been tried on hosted test machines only: treat a result as a lead. On a Mac the tool reads the operating system version, the apps in /Applications and
 /System/Applications, and the Homebrew Cellar folder names, all from files; it never runs `brew` and never opens a folder macOS protects with a permission
 dialog. For a Mac, a fix is judged per macOS release: Apple lists fixes only for the releases it still patches, so an older release, or a Mac with a
 background security improvement letter such as `(a)`, is reported as "undetermined", never as fixed. `--discover --all`, `posture` and `inventory --share` do not read a Mac yet
@@ -262,7 +265,7 @@ lattice-scan posture --format json      # or --json FILE (mode 0600): the full r
 | Programs replaced by a package update after they started (they still run the old version) | no | yes |
 | `ld.so.preload`, accounts other than root with user id 0, cron and setuid files no package owns | no | yes |
 
-Command line arguments are never recorded (they carry passwords). Programs in containers, snaps and flatpaks are attributed to those. Package ownership is read for dpkg, apk and rpm; without one of them nothing is judged by ownership. Windows and macOS are not covered. A process that hides from the user it runs as is out of reach of any tool that runs as that user: this is a first look, not monitoring.
+Command line arguments are never recorded (they carry passwords). Programs in containers, snaps and flatpaks are attributed to those. Package ownership is read for dpkg, apk and rpm; without one of them nothing is judged by ownership. The table above is Linux; Windows has its own quick posture (see Platforms) and macOS is not covered. A process that hides from the user it runs as is out of reach of any tool that runs as that user: this is a first look, not monitoring.
 
 ## What leaves the machine
 
