@@ -17,7 +17,8 @@ from .windows import HKLM
 
 FIREWALL = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
 FIREWALL_POLICY = r"SOFTWARE\Policies\Microsoft\WindowsFirewall"
-PROFILES = (("domain", "DomainProfile", "DomainProfile"), ("private", "StandardProfile", "StandardProfile"), ("public", "PublicProfile", "PublicProfile"))
+# (shown name, key of the local setting, keys group policy may use: current templates write PrivateProfile, older ones StandardProfile)
+PROFILES = (("domain", "DomainProfile", ("DomainProfile",)), ("private", "StandardProfile", ("PrivateProfile", "StandardProfile")), ("public", "PublicProfile", ("PublicProfile",)))
 TS = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
 TS_POLICY = r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
 REALTIME = r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection"
@@ -89,8 +90,10 @@ def collect(reg=None, runner=run, progress=lambda s: None) -> dict:
         obs.append({"level": level, "topic": topic, "text": text, "code": "", "next": nxt})
 
     managers = []
-    for label, key, policy in PROFILES:
-        v, read = setting(reg, f"{FIREWALL_POLICY}\\{policy}", f"{FIREWALL}\\{key}", "EnableFirewall")
+    for label, key, policies in PROFILES:
+        ruled = [x for x in (reg.value(HKLM, f"{FIREWALL_POLICY}\\{n}", "EnableFirewall") for n in policies) if isinstance(x, int)]
+        local = reg.value(HKLM, f"{FIREWALL}\\{key}", "EnableFirewall")
+        v, read = (min(ruled), True) if ruled else (local, isinstance(local, int))
         managers.append({"name": f"Windows Firewall, {label} network", "enabled": bool(v) if read else None})
         if not read:
             unread.append(f"the firewall setting for {label} networks")
@@ -101,9 +104,9 @@ def collect(reg=None, runner=run, progress=lambda s: None) -> dict:
     ports: list[dict] = []
     netstat, tasklist = system32("netstat.exe"), system32("tasklist.exe")
     rc, text = runner([netstat, "-ano"]) if netstat else (-1, "")
-    ports_read = rc == 0
+    ports = parse_netstat(text) if rc == 0 else []
+    ports_read = bool(ports)   # Windows always listens on something: nothing parsed means the output was not understood
     if ports_read:
-        ports = parse_netstat(text)
         rc, listing = runner([tasklist, "/fo", "csv", "/nh"])
         names = parse_tasklist(listing) if rc == 0 else {}
         for p in ports:
@@ -111,7 +114,7 @@ def collect(reg=None, runner=run, progress=lambda s: None) -> dict:
         if not names:
             unread.append("the names of the programs behind the ports")
     else:
-        unread.append("listening ports (netstat did not run)")
+        unread.append("listening ports (netstat did not run, or its output was not understood)")
     fw_open = bool(off) or any(m["enabled"] is None for m in managers)
 
     deny, read = setting(reg, TS_POLICY, TS, "fDenyTSConnections")
@@ -136,7 +139,9 @@ def collect(reg=None, runner=run, progress=lambda s: None) -> dict:
         if not read:
             unread.append("whether Defender real-time protection is on (no setting says so; check Windows Security)")
     smb, read = setting(reg, SMB, SMB, "SMB1")
-    if read and smb == 1:
+    if not read:
+        unread.append("whether the old SMB 1 protocol is on (no setting says so; check Windows Features)")
+    elif smb == 1:
         add("attention", "smb", "The old SMB 1 file-sharing protocol is switched on for this PC.", "Turn off 'SMB 1.0/CIFS File Sharing Support' in Windows Features.")
     wide = {p["port"] for p in ports if p["proto"] == "tcp" and p["bind"] == "all interfaces"}
     for port in sorted(wide & set(posture.SENSITIVE_PORTS)):
@@ -165,10 +170,10 @@ def render(d: dict) -> str:
             L.append(f"  ... {len(shown) - 40} more (--format json lists all)")
     else:
         L.append("LISTENING PORTS  not read")
-    L += ["", "FIREWALL"]
+    L += ["", "FIREWALL  (as set; whether the service is running is not checked)"]
     L += [f"  {m['name']}: " + ("on" if m["enabled"] else "off" if m["enabled"] is False else "not read") for m in d["firewall"]["managers"]]
     word = {True: "on", False: "off", None: "not read"}
-    L += ["", f"REMOTE DESKTOP  {word[d['remoteDesktop']]}", f"DEFENDER REAL-TIME PROTECTION  {d['defenderRealtime']}",
+    L += ["", f"REMOTE DESKTOP  {word[d['remoteDesktop']]}", f"DEFENDER REAL-TIME PROTECTION  {d['defenderRealtime']} (as set; the service itself is not checked)",
           f"RESTART PENDING  {'yes' if d['restartPending'] else 'no sign of one'}", "", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
     if not d["observations"]:
         L.append("  nothing stood out in what could be read")

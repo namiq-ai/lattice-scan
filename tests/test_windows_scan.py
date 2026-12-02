@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 NamiQ LLC
 """Reading and judging a Windows PC from an invented registry."""
-import sys, unittest
+import io, sys, unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -21,7 +23,7 @@ class Reg:
         if office:
             self.v[(w.OFFICE_KEY, "VersionToReport")] = office
         self.keys = []
-        for i, (name, version) in enumerate(apps):
+        for i, (name, version) in enumerate(apps or [("Some Tool", "1.0")]):
             self.v[(UN + f"\\k{i}", "DisplayName")] = name
             self.v[(UN + f"\\k{i}", "DisplayVersion")] = version
             self.keys.append(f"k{i}")
@@ -99,6 +101,64 @@ class Judge(unittest.TestCase):
         e = {"cve": "x", "vendor": "Microsoft", "product": "Office", "ranges": [], "affected": ["microsoft/365_apps"]}
         self.assertEqual(w.check(e, inv)["verdict"], "undetermined")
         self.assertEqual(w.check(entry("Google", "Chromium", [rng("google/chrome", "157.0.8103.50")]), inv)["verdict"], "undetermined")
+
+
+class FoundInReview(unittest.TestCase):
+    """Each of these once read as safer than it was."""
+
+    def full(self, e):
+        return {**e, "added": "2026-01-01", "due": "2026-02-01"}
+
+    def test_a_windows_match_is_judged_not_turned_into_a_lead(self):
+        inv = w.collect(Reg(apps=[("Google Chrome", "100.0.0.1")]))
+        for e in (self.full(entry("Google", "Chromium V8", [rng("google/chrome", "157.0.0.0")])),
+                  self.full(entry("Microsoft", "Defender", [rng("microsoft/malware_protection_engine", "1.1.26040.8")]))):
+            m = cli.candidate(e, inv)
+            self.assertIsNotNone(m)
+            self.assertNotEqual(e.get("matchBasis"), "lead")
+            self.assertEqual(cli.impact(e, {**inv, "hash": "h"}, m[1], m[2])["versionCheck"]["verdict"], "in-range")
+
+    def test_a_bound_for_another_build_does_not_clear_this_one(self):
+        e = entry(ranges=[rng("microsoft/windows_10_22h2", "10.0.19044.3324")])
+        self.assertEqual(w.check(e, w.collect(Reg(build="19045", ubr=2)))["verdict"], "undetermined")
+
+    def test_every_copy_and_every_named_program_is_judged(self):
+        inv = w.collect(Reg(apps=[("Google Chrome", "90.0.0.1"), ("Google Chrome", "158.0.0.1")]))
+        self.assertEqual(w.check(entry("Google", "Chrome", [rng("google/chrome", "156.0.0.0", start_including="150.0.0.0")]), inv)["verdict"], "outside-range")
+        self.assertEqual(w.check(entry("Google", "Chrome", [rng("google/chrome", "159.0.0.0", start_including="150.0.0.0")]), inv)["verdict"], "in-range")
+        inv = w.collect(Reg(apps=[("Google Chrome", "158.0.0.1"), ("Mozilla Thunderbird (x64 en-US)", "102.1.0")]))
+        e = entry("Google", "Chromium", [rng("google/chrome", "116.0.0.0"), rng("mozilla/thunderbird", "102.15.1")])
+        self.assertEqual(w.check(e, inv)["verdict"], "in-range")
+
+    def test_a_program_without_a_version_is_undetermined(self):
+        inv = w.collect(Reg(apps=[("WinRAR", "")]))
+        self.assertEqual(w.check(entry("RARLAB", "WinRAR", [rng("rarlab/winrar", "7.12")]), inv)["verdict"], "undetermined")
+
+    def test_office(self):
+        inv = w.collect(Reg(apps=[("Microsoft Office Professional Plus 2016", "16.0.4266.1001")]))
+        self.assertIn("microsoft office", inv["packages"])
+        e = {"cve": "x", "vendor": "Microsoft", "product": "Office", "ranges": [rng("microsoft/office", "16.0.1000.1")], "affected": ["microsoft/office", "microsoft/365_apps"]}
+        self.assertEqual(w.check(e, inv)["verdict"], "undetermined")
+
+    def test_microsoft_is_never_ruled_out_unplaced(self):
+        inv = w.collect(Reg())
+        for product in ("SMBv1", "MSHTML", "DWM Core Library", "HTTP.sys", "Netlogon"):
+            self.assertTrue(w.parts({"cve": "x", "vendor": "Microsoft", "product": product}, inv), product)
+        for product in ("SharePoint Server", "Active Directory", "Visual Studio", "Office"):
+            e = {"cve": "x", "vendor": "Microsoft", "product": product}
+            self.assertTrue(cli.candidate(dict(e), inv) or cli.not_checked(e, inv), product)
+
+    def test_no_program_list_is_no_inventory(self):
+        r = Reg()
+        r.keys = []
+        self.assertEqual(w.collect(r), {})
+
+    def test_report_and_exposed_stop_on_windows(self):
+        for argv in (["--report"], ["--discover", "--report"], ["recent", "--exposed"], ["--cve", "CVE-2026-0001", "--fail-on", "exposed"]):
+            err = io.StringIO()
+            with mock.patch.object(sys, "argv", ["lattice-scan", *argv]), mock.patch.object(sys, "platform", "win32"), redirect_stderr(err), self.assertRaises(SystemExit) as e:
+                cli._main()
+            self.assertEqual(e.exception.code, 3, argv)
 
 
 class Wired(unittest.TestCase):

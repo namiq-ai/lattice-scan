@@ -239,7 +239,7 @@ def published_ports(h: Host) -> list[dict]:
     rc, out = h.run(["docker", "ps", "--format", "{{.Image}}\t{{.Ports}}"])
     if rc == 0:
         return parse_published(out)
-    if rc > 0:   # docker is installed and refused or is not answering: say so, an empty list would read as "none published"
+    if rc > 0 or shutil.which("docker"):   # docker is installed and refused, timed out or is not answering: say so, an empty list would read as "none published"
         h.unreadable.add("ports published by containers (docker did not answer this user)")
     return []
 
@@ -480,7 +480,7 @@ def processes(h: Host, owners: Owners, images: dict[str, str]) -> dict:
 
 
 def persistence(h: Host, owners: Owners) -> dict:
-    out: dict = {}
+    out: dict = {} if owners.manager else {"ownershipRead": False}
     pre = h.read("/etc/ld.so.preload").strip()
     out["ldPreload"] = [l for l in pre.splitlines() if l.strip() and not l.startswith("#")]
     users = []
@@ -720,8 +720,10 @@ def render(d: dict) -> str:
     pe = d.get("persistence")
     if pe:
         L.append("")
-        L.append(f"PERSISTENCE  ld.so.preload: {len(pe['ldPreload'])}; extra uid 0 accounts: {len(pe['extraUid0Users'])}; setuid files no package owns: {len(pe['suidNoPackage'])}; "
-                 f"job files no package owns: {len(pe['cronFilesNoPackage'])}; timers: {pe['timers'] if pe['timers'] is not None else '?'}")
+        owned = pe.get("ownershipRead", True)
+        count = lambda k: str(len(pe[k])) if owned else "not read"   # noqa: E731
+        L.append(f"PERSISTENCE  ld.so.preload: {len(pe['ldPreload'])}; extra uid 0 accounts: {len(pe['extraUid0Users'])}; setuid files no package owns: {count('suidNoPackage')}; "
+                 f"job files no package owns: {count('cronFilesNoPackage')}; timers: {pe['timers'] if pe['timers'] is not None else '?'}")
     L.append("")
     L.append("FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)")
     if not d["observations"]:

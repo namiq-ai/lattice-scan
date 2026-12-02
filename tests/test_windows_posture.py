@@ -37,6 +37,10 @@ def fw(state):
     return {(f"{wp.FIREWALL}\\{key}", "EnableFirewall"): state for _, key, _ in wp.PROFILES}
 
 
+def policy(name, state):
+    return {(f"{wp.FIREWALL_POLICY}\\{name}", "EnableFirewall"): state}
+
+
 def runner(calls, ok=True):
     def run(cmd, timeout=60):
         calls.append(cmd)
@@ -66,6 +70,16 @@ class Posture(unittest.TestCase):
         self.assertIn("REMOTE DESKTOP  not read", text)
         for what in ("listening ports", "Remote Desktop", "real-time", "firewall setting"):
             self.assertTrue(any(what in u for u in d["unreadable"]), what)
+
+    def test_private_network_policy_under_either_name(self):
+        for name in ("PrivateProfile", "StandardProfile"):
+            d = wp.collect(Reg({**fw(1), **policy(name, 0)}), runner([]))
+            self.assertEqual([m["enabled"] for m in d["firewall"]["managers"]], [True, False, True], name)
+
+    def test_no_sockets_parsed_and_no_smb_setting_are_not_read(self):
+        d = wp.collect(Reg(fw(1)), lambda cmd, timeout=60: (0, "something else"))
+        self.assertFalse(d["portsRead"])
+        self.assertTrue(any("SMB 1" in u for u in d["unreadable"]))
 
     def test_group_policy_wins(self):
         values = {**fw(1), (f"{wp.FIREWALL_POLICY}\\PublicProfile", "EnableFirewall"): 0}

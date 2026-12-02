@@ -127,7 +127,7 @@ def save_pending(directory, claim: str, address: str, record: dict, wants_key: b
         f = d / PENDING_NAME
         tmp = f.with_name(PENDING_NAME + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump({"claim": claim, "address": address, "record": record, "wants_key": bool(wants_key), "at": clock()}, fh)
         os.replace(tmp, f)
         return True
@@ -139,7 +139,7 @@ def load_pending(directory, clock=time.time) -> dict | None:
     from pathlib import Path
     f = Path(directory) / PENDING_NAME
     try:
-        d = json.loads(f.read_text())
+        d = json.loads(f.read_text(encoding="utf-8"))
         if isinstance(d, dict) and isinstance(d.get("claim"), str) and isinstance(d.get("record"), dict) and clock() - float(d.get("at", 0)) < PENDING_MAX_AGE:
             return d
     except (OSError, ValueError, TypeError):

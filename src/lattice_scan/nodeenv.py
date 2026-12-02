@@ -36,7 +36,7 @@ def _read_pkg(p: Path):
     try:
         if p.stat().st_size > MAX_BYTES:
             return None
-        d = json.loads(p.read_text(errors="replace"))
+        d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return None
     if not isinstance(d, dict):

@@ -106,8 +106,9 @@ def newer(a: str, b: str) -> bool:
     return key(a) > key(b)
 
 
-def read_apps(reg) -> tuple[dict[str, str], int]:
-    """({name: version}, programs with a name and no version). Where two copies share a name the OLDEST version is kept: that copy can still be run."""
+def read_apps(reg, copies: dict | None = None) -> tuple[dict[str, str], int]:
+    """({name: version}, programs with a name and no version, kept as 'unknown'). Where copies share a name the OLDEST version is shown, and every version is put in
+    `copies`, because each one is judged: any of them can still be run."""
     out: dict[str, str] = {}
     unread = 0
     for hive, base in UNINSTALL:
@@ -121,8 +122,10 @@ def read_apps(reg) -> tuple[dict[str, str], int]:
                 continue
             if not version:
                 unread += 1
-                continue
-            if name not in out or newer(out[name], version):
+                version = "unknown"
+            if copies is not None and version not in copies.setdefault(name, []):
+                copies[name].append(version)
+            if name not in out or out[name] == "unknown" or (version != "unknown" and newer(out[name], version)):
                 out[name] = version
     return out, unread
 
@@ -150,27 +153,36 @@ def reboot_pending(reg) -> bool:
 
 
 def collect(reg=None, progress=lambda s: None) -> dict:
-    """The inventory of this PC in the shape the matcher already reads (see cli.inventory); {} when the Windows build cannot be read."""
+    """The inventory of this PC in the shape the matcher already reads (see cli.inventory); {} when the Windows build or the installed programs cannot be read."""
     reg = reg or Registry()
     osr = read_os(reg)
     if not osr:
         return {}
-    apps, unread = read_apps(reg)
+    copies: dict[str, list[str]] = {}
+    apps, unread = read_apps(reg, copies)
+    if not apps:
+        return {}   # every PC lists some program: an empty list means the keys were not read, and would rule everything out
     defender, office = read_defender(reg), read_office(reg)
+    if not office:   # an MSI or volume-licence Office has no Click-to-Run key: its entry among the installed programs says it is here
+        office = next((v for n, v in sorted(apps.items()) if re.match(r"microsoft (office|word|excel|outlook|powerpoint)\b", n)), "")
     if office:
-        apps.setdefault("microsoft office", office)
+        apps["microsoft office"] = office
     if "engine" in defender or "platform" in defender:
         apps.setdefault("microsoft defender", defender.get("platform") or defender["engine"])
     progress(f"[host] {osr['label']} build {osr['version']}, {len(apps)} programs read" + (f" ({unread} without a version)" if unread else "")
              + (", a restart is pending" if reboot_pending(reg) else ""))
     return {"kernel": "", "os": f"{osr['label']} build {osr['version']}", "family": "windows", "osInfo": osr, "manager": "windows", "host": {}, "packages": apps,
-            "snaps": {}, "images": [], "imageDetails": {}, "node": "", "restartRequired": reboot_pending(reg), "appsUnread": unread, "defender": defender}
+            "snaps": {}, "images": [], "imageDetails": {}, "node": "", "restartRequired": reboot_pending(reg), "appsUnread": unread, "defender": defender, "copies": copies}
 
 
 # ---------------------------------------------------------------- what a CVE is about on this PC
 
 OS_PRODUCT = re.compile(r"windows(_server)?(_\w+)?")
-SERVER_PRODUCTS = re.compile(r"exchange|sharepoint|sql server|configuration manager|update service|active directory")
+SERVER_PRODUCTS = re.compile(r"exchange(?! protocol)(?<!key exchange)|sharepoint|sql server|configuration manager|update service|active directory")
+# parts of Windows that CISA files under their own name. A match only means "read the CVE": NVD's ranges then decide.
+OS_WORDS = re.compile(r"windows|win32|directx|internet explorer|^microsoft$|\bsmb|mshtml|trident|\bgdi|graphics|\bdwm\b|desktop window manager|smartscreen|ancillary function|winsock|"
+                      r"\bcsrss\b|client.server run|kerberos|http\.sys|http protocol|internet key exchange|netlogon|task scheduler|winverifytrust|ntfs|ntlm|print spooler|"
+                      r"common log file|message queuing|remote desktop|scripting engine|jscript|vbscript|cryptoapi|\bkernel\b|\bshell\b|\bcom\+|\bole\b|installer")
 
 
 def _is_os_name(product: str) -> bool:
@@ -191,11 +203,14 @@ def parts(entry: dict, inv: dict) -> list[dict]:
 
     def add(label: str, version: str, rs: list[dict], kind: str) -> None:
         out.append({"label": label, "version": version, "ranges": rs, "kind": kind})
+
+    def copies(name: str) -> list[str]:
+        return (inv.get("copies") or {}).get(name) or [pk[name]]
     os_slugs = {s for s in slugs if s.startswith("microsoft/") and _is_os_name(s[10:])}
-    cisa_os = ms and bool(re.search(r"windows|win32k|directx|internet explorer|^microsoft$", product)) and "defender" not in product
+    cisa_os = ms and bool(OS_WORDS.search(product)) and not re.search(r"defender|malware protection", product)
     if o and (os_slugs or (cisa_os and not slugs)):
         add(f"{o['label']} build {o['version']}", o["version"], ranges.get("microsoft/" + o["release"], []) if o.get("release") else [], "os")
-    if "microsoft/malware_protection_engine" in slugs or (not slugs and ms and "defender" in product):
+    if "microsoft/malware_protection_engine" in slugs or (not slugs and ms and re.search(r"defender|malware protection", product)):
         if de.get("engine"):
             add(f"Microsoft Defender engine {de['engine']}", de["engine"], ranges.get("microsoft/malware_protection_engine", []), "app")
     if "microsoft/defender_antimalware_platform" in slugs and de.get("platform"):
@@ -205,9 +220,11 @@ def parts(entry: dict, inv: dict) -> list[dict]:
         add(f"Microsoft Office {pk['microsoft office']}", pk["microsoft office"], [r for s in office_slugs for r in ranges.get(s, [])], "office")
     chromium = "google/chrome" in slugs or (not slugs and vendor == "google" and "chrom" in product)
     if chromium and "google chrome" in pk:
-        add(f"Google Chrome {pk['google chrome']}", pk["google chrome"], ranges.get("google/chrome", []), "app")
+        for v in copies("google chrome"):
+            add(f"Google Chrome {v}", v, ranges.get("google/chrome", []), "app")
     if (chromium or "microsoft/edge_chromium" in slugs) and "microsoft edge" in pk:   # Edge has its own version numbers: Chrome's range says nothing about them
-        add(f"Microsoft Edge {pk['microsoft edge']}", pk["microsoft edge"], ranges.get("microsoft/edge_chromium", []), "app")
+        for v in copies("microsoft edge"):
+            add(f"Microsoft Edge {v}", v, ranges.get("microsoft/edge_chromium", []), "app")
     for name, nvd, cisa in (("mozilla firefox", ("mozilla/firefox",), "firefox"), ("mozilla firefox esr", ("mozilla/firefox_esr", "mozilla/firefox"), "firefox"),
                             ("winrar", ("rarlab/winrar",), "winrar"), ("7-zip", ("7-zip/7-zip",), "7-zip"),
                             ("notepad++", ("notepad-plus-plus/notepad++",), "notepad++"),
@@ -216,11 +233,25 @@ def parts(entry: dict, inv: dict) -> list[dict]:
             continue
         mine = [s for s in nvd if s in slugs]
         if mine or (not slugs and cisa in product):
-            if name.startswith("adobe") and re.fullmatch(r"\d+\.\d+\.3\d{4}", pk[name]):   # the classic (2020, 2024) track: its builds start with 3
-                mine = [s for s in mine if s in ("adobe/acrobat", "adobe/acrobat_reader")]
-            elif name.startswith("adobe"):
-                mine = [s for s in mine if s.endswith("_dc")]
-            add(f"{name} {pk[name]}", pk[name], [r for s in mine for r in ranges.get(s, [])], "app")
+            for v in copies(name):
+                use = mine
+                if name.startswith("adobe") and re.fullmatch(r"\d+\.\d+\.3\d{4}", v):   # the classic (2020, 2024) track: its builds start with 3
+                    use = [s for s in mine if s in ("adobe/acrobat", "adobe/acrobat_reader")]
+                elif name.startswith("adobe"):
+                    use = [s for s in mine if s.endswith("_dc")]
+                add(f"{name} {v}", v, [r for s in use for r in ranges.get(s, [])], "app")
+    # any other installed program NVD names for this CVE: without it, one fixed browser would answer for a mail client or viewer that carries the same flaw
+    known = ("google chrome", "microsoft edge", "microsoft office", "microsoft defender", "mozilla firefox", "mozilla firefox esr", "winrar", "7-zip", "notepad++",
+             "adobe acrobat", "adobe acrobat reader")
+    for slug, rs in sorted(ranges.items()):
+        vendor_slug, _, phrase = slug.partition("/")
+        phrase = phrase.replace("_", " ")
+        if len(phrase) < 4 or _is_os_name(slug.partition("/")[2]) or slug == "google/chrome" or vendor_slug == "microsoft" and phrase in ("office", "word", "excel", "outlook", "powerpoint"):
+            continue
+        for name in sorted(pk):
+            if name not in known and re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", name):
+                for v in copies(name):
+                    add(f"{name} {v}", v, rs, "app")
     return out
 
 
@@ -251,13 +282,21 @@ def judge(part: dict) -> dict:
         why = {"os": "NVD lists no build range for this Windows release; it may be unaffected or out of support, and that is not shown as fixed",
                "office": "NVD gives no Office build range for this CVE; compare File > Account with Microsoft's advisory"}.get(part["kind"], "no version range names this program")
         return {"verdict": "undetermined", "why": f"{part['label']}: {why}"}
-    res = [inside(part["version"], r) for r in part["ranges"]]
+    def one(r: dict) -> bool | None:
+        if part["kind"] == "os":   # a bound for another build number says nothing about this one (NVD has carried a 21H2 build on a 22H2 range)
+            end, here = numbers(r.get("end_excluding") or r.get("end_including") or ""), numbers(part["version"])
+            if not end or not here or end[:3] != here[:3]:
+                return None
+        return inside(part["version"], r)
+    res = [one(r) for r in part["ranges"]]
     shown = ", ".join(f"{r.get('product')} before {r.get('end_excluding') or r.get('end_including') or '?'}" for r in part["ranges"][:4])
     if any(res):
         note = " (a hot-patched system can report a lower build: check Windows Update)" if part["kind"] == "os" else ""
         return {"verdict": "in-range", "why": f"{part['label']} is inside {shown}{note}"}
     if any(x is None for x in res):
         return {"verdict": "undetermined", "why": f"{part['label']}: a range could not be compared ({shown})"}
+    if part["kind"] == "office":   # Click-to-Run and installer editions are numbered apart, and NVD often ranges only one of them
+        return {"verdict": "undetermined", "why": f"{part['label']} is outside {shown}, but these ranges may be for another kind of Office: compare File > Account with Microsoft's advisory"}
     return {"verdict": "outside-range", "why": f"{part['label']} is outside {shown}"}
 
 

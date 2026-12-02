@@ -87,7 +87,7 @@ def save(folder: Path, snap: dict, keep: int = KEEP) -> Path:
     os.chmod(d, 0o700)
     path = d / (snap["at"].replace(":", "").replace("-", "") + ".json")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(snap, sort_keys=True))
     for old in sorted(d.glob("*.json"))[:-keep]:
         old.unlink(missing_ok=True)
@@ -97,7 +97,7 @@ def save(folder: Path, snap: dict, keep: int = KEEP) -> Path:
 def latest(folder: Path) -> dict | None:
     for f in sorted((folder / "snapshots").glob("*.json"), reverse=True):
         try:
-            s = json.loads(f.read_text())
+            s = json.loads(f.read_text(encoding="utf-8"))
             if s.get("schema") == SCHEMA:
                 return s
         except (OSError, ValueError):
