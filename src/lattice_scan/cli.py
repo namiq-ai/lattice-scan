@@ -73,8 +73,8 @@ def saved_key() -> str:
     """The key `get-key` stored, if the file is still private to this user. A key file anyone else can read is ignored, not used."""
     f = OUT / "key"
     try:
-        if f.is_file() and (f.stat().st_mode & 0o077) == 0:
-            return f.read_text().strip()
+        if f.is_file() and (sys.platform == "win32" or (f.stat().st_mode & 0o077) == 0):   # Windows has no such mode bits: the file sits in the user's own profile
+            return f.read_text(encoding="utf-8").strip()
     except OSError:
         pass
     return ""
@@ -202,7 +202,7 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 def open_private(path: Path, mode: str = "a"):
     """Open a records file created 0600, whatever the umask: the records name this host's software, and the folder's own 0700 is not the only door."""
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == "a" else os.O_TRUNC)
-    return os.fdopen(os.open(path, flags, 0o600), mode)
+    return os.fdopen(os.open(path, flags, 0o600), mode, encoding="utf-8")
 
 
 def write_private(path: Path, text: str) -> None:
@@ -292,7 +292,7 @@ def write_cache_file(f: Path, text: str) -> None:
     f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = f.with_name(f"{f.name}.{os.getpid()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
     os.replace(tmp, f)
 
@@ -301,7 +301,7 @@ def pace_calls() -> int:
     """Calls a minute the server last said keyless access allows (its `access.limits.calls_per_minute`), else the built-in 5. Remembered across runs
     for a week, so a limit the operator raises is followed without a new release."""
     try:
-        d = json.loads(limits_path().read_text())
+        d = json.loads(limits_path().read_text(encoding="utf-8"))
         n = int(d["calls_per_minute"])
         if 1 <= n <= 600 and time.time() - float(d["seen"]) < 7 * 86400 and d.get("url") == URL:   # a limit seen on another server is not this server's
             return n
@@ -340,7 +340,7 @@ def key_days_notice(value: str | None, today: str | None = None) -> bool:
     day = today or dt.date.today().isoformat()
     f = cache_dir() / "key-notice.json" if not (PACE_FILE or env("PACE_FILE")) else pace_path().with_name(pace_path().name + ".key-notice.json")
     try:
-        if json.loads(f.read_text()).get("day") == day:
+        if json.loads(f.read_text(encoding="utf-8")).get("day") == day:
             return False
     except (OSError, ValueError, AttributeError):
         pass
@@ -385,7 +385,7 @@ def _cache_key(tool: str, args: dict) -> str | None:
 
 def read_cache_load() -> dict:
     try:
-        d = json.loads(read_cache_path().read_text())
+        d = json.loads(read_cache_path().read_text(encoding="utf-8"))
         return d if isinstance(d, dict) and isinstance(d.get("entries"), dict) else {"entries": {}}
     except (OSError, ValueError):
         return {"entries": {}}
@@ -443,7 +443,7 @@ def read_cache_put(tool: str, args: dict, data: dict) -> None:
 
 def pace_times() -> list[float]:
     try:
-        return [t for t in json.loads(pace_path().read_text()) if isinstance(t, (int, float))]
+        return [t for t in json.loads(pace_path().read_text(encoding="utf-8")) if isinstance(t, (int, float))]
     except (OSError, ValueError, TypeError):
         return []
 
@@ -464,7 +464,7 @@ def pace_note() -> None:
     try:
         f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = f.with_name(f"{f.name}.{os.getpid()}")
-        tmp.write_text(json.dumps(keep))
+        tmp.write_text(json.dumps(keep), encoding="utf-8")
         os.replace(tmp, f)
     except OSError:
         pass
@@ -521,7 +521,7 @@ def queue_load() -> list[dict]:
     """The events waiting to be sent: only the known fields (the four, and the os family if it is linux or macos), only well-formed rows, none older than QUEUE_DAYS."""
     out: list[dict] = []
     try:
-        lines = report_queue_path().read_text().splitlines()
+        lines = report_queue_path().read_text(encoding="utf-8").splitlines()
     except OSError:
         return out
     limit = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=QUEUE_DAYS)).isoformat()
@@ -548,7 +548,7 @@ def queue_save(events: list[dict]) -> None:
         f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = f.with_name(f"{f.name}.{os.getpid()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as h:
+        with os.fdopen(fd, "w", encoding="utf-8") as h:
             h.write("".join(json.dumps(e) + "\n" for e in events[-QUEUE_MAX:]))
         os.replace(tmp, f)
     except OSError:
@@ -831,6 +831,7 @@ class Lattice:
 
 from lattice_scan import report  # noqa: E402
 from lattice_scan import macos as macos_reader  # noqa: E402
+from lattice_scan import windows as windows_reader  # noqa: E402
 from lattice_scan import lattice_version as lv  # noqa: E402   # the one implementation of versions, ranges, product ids and the verdict ladder
 from lattice_scan import lattice_identity as li  # noqa: E402   # the identity join: an installed package meets a CVE through its package identity
 from lattice_scan import identities as identity_list  # noqa: E402   # the signed list of package identities per exploited CVE
@@ -885,7 +886,7 @@ def hardware() -> dict:
     """What this machine is: manufacturer, model, version, board, firmware. Read from the kernel's own files; serial numbers and UUIDs are left out on purpose."""
     def rd(p: str) -> str:
         try:
-            v = Path(p).read_text(errors="replace").replace("\0", "").strip()
+            v = Path(p).read_text(encoding="utf-8", errors="replace").replace("\0", "").strip()
         except OSError:
             return ""
         return "" if v.lower() in PLACEHOLDER else v
@@ -903,7 +904,7 @@ def hardware() -> dict:
     h["arch"] = run(["uname", "-m"]).strip()
     cpu = ""
     try:
-        for l in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+        for l in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
             if l.lower().startswith(("model name", "hardware", "cpu model")) and ":" in l:
                 cpu = l.split(":", 1)[1].strip()
                 break
@@ -913,7 +914,7 @@ def hardware() -> dict:
         cpu = next((l.split(":", 1)[1].strip() for l in run(["lscpu"]).splitlines() if l.lower().startswith("model name") and ":" in l), "")
     h["cpu"] = cpu
     try:
-        kb = next(int(l.split()[1]) for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemTotal:"))
+        kb = next(int(l.split()[1]) for l in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines() if l.startswith("MemTotal:"))
         h["memoryGiB"] = round(kb / 1048576, 1)
     except (OSError, StopIteration, ValueError, IndexError):
         pass
@@ -1316,7 +1317,7 @@ def deep_hint(inv: dict) -> None:
         return
     last = ""
     try:
-        d = json.loads((OUT / DEEP_STAMP).read_text())
+        d = json.loads((OUT / DEEP_STAMP).read_text(encoding="utf-8"))
         age = (dt.date.fromisoformat(TODAY) - dt.date.fromisoformat(d["on"])).days
         last = f" Last deep scan: {d['on']} ({age} days ago" + ("; worth repeating)." if age >= 30 else ").")
     except (OSError, ValueError, KeyError):
@@ -1374,7 +1375,7 @@ def reuse_deep(out: dict[str, dict], ids_now: dict[str, str], running: set[str])
     if env("DEEP_CACHE", "on").lower() == "off":
         return
     try:
-        saved = json.loads((OUT / DEEP_IMAGES).read_text())
+        saved = json.loads((OUT / DEEP_IMAGES).read_text(encoding="utf-8"))
         age = (dt.date.fromisoformat(TODAY) - dt.date.fromisoformat(saved["on"])).days
         images = saved["images"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -1484,6 +1485,38 @@ MACOS_STOP = ("This computer runs macOS. This part of the host scan (--discover 
               "These work on a Mac: lattice-scan --cve CVE-..., recent, enrich, and project <folder>. They check macOS itself, its apps and Homebrew.")
 
 
+STILL_WORKS = "These work here: lattice-scan project <folder> (checks what a project declares) and enrich (is an id in CISA's list)."
+
+
+def stop_unsupported(why: str) -> None:
+    """Where the host cannot be read, every comparison would say 'ruled out', which a reader takes as 'safe'. Say so and stop (exit 3)."""
+    print(f"{why} The host scan would report nothing, and that would not mean safe.\n{STILL_WORKS}", file=sys.stderr)
+    raise SystemExit(3)
+
+
+def stop_unsupported_system() -> None:
+    if not sys.platform.startswith(("linux", "darwin")):
+        stop_unsupported(f"lattice-scan cannot read the software on this system ({sys.platform}) yet.")
+
+
+WINDOWS_STOP = ("This computer runs Windows. This part (--discover --all, --report, --exposed, posture --attack, inventory --share) cannot read Windows yet, so it would report nothing, and that would not mean safe.\n"
+                "These work on Windows: lattice-scan --cve CVE-..., recent, posture, enrich, and project <folder>.")
+
+
+def stop_on_windows() -> None:
+    if sys.platform == "win32":
+        print(WINDOWS_STOP, file=sys.stderr)
+        raise SystemExit(3)
+
+
+def windows_inventory() -> dict:
+    inv = windows_reader.collect(progress=progress)
+    if not inv:
+        stop_unsupported("The Windows version or the list of installed programs could not be read from the registry.")
+    inv["hash"] = hashlib.sha256(json.dumps({k: inv[k] for k in ("packages", "copies", "os", "defender")}, sort_keys=True).encode()).hexdigest()[:12]
+    return inv
+
+
 def stop_on_macos() -> None:
     """A Mac has none of the Linux sources the host scan reads, so every host comparison would say 'no match', which a reader takes as 'safe'. Stop instead (exit 3)."""
     if sys.platform == "darwin":
@@ -1524,7 +1557,7 @@ def macos_inventory(macos) -> dict:
 def inventory() -> dict:
     fixed = env("INVENTORY")
     if fixed:
-        inv = json.loads(Path(fixed).read_text())
+        inv = json.loads(Path(fixed).read_text(encoding="utf-8"))
         inv.setdefault("hash", "fixed")
         inv.setdefault("host", {})
         inv.setdefault("imageDetails", {})
@@ -1533,6 +1566,9 @@ def inventory() -> dict:
     if sys.platform == "darwin":
         from . import macos
         return macos_inventory(macos)
+    if sys.platform == "win32":
+        return windows_inventory()
+    stop_unsupported_system()
     pk: dict[str, str] = {}
     srcs: dict[str, str] = {}   # binary -> source package where they differ (package_sources says why); stays in the local inventory
     manager = "dpkg"
@@ -1561,10 +1597,12 @@ def inventory() -> dict:
             if m:
                 pk[m.group(1)] = m.group(2)
         try:
-            srcs = {n: s for n, s in package_sources(Path("/lib/apk/db/installed").read_text(errors="replace"), "apk").items() if n in pk}
+            srcs = {n: s for n, s in package_sources(Path("/lib/apk/db/installed").read_text(encoding="utf-8", errors="replace"), "apk").items() if n in pk}
         except OSError:
             pass
     progress(f"[host] packages: {len(pk)} installed ({manager if pk else 'no package manager found'})")
+    if not pk:
+        stop_unsupported("No installed package could be read: lattice-scan reads dpkg, rpm and apk, and none of them answered.")
     python = {}
     if env("PYTHON") in ("1", "true", "yes"):
         python = pyenv.collect([x for x in env("PYTHON_PATHS").split(os.pathsep) if x])
@@ -1585,7 +1623,7 @@ def inventory() -> dict:
     progress(f"[host] container images running (names only): {len(images)}")
     osr, os_release = "", ""
     try:
-        rel = parse_os_release(Path("/etc/os-release").read_text())
+        rel = parse_os_release(Path("/etc/os-release").read_text(encoding="utf-8"))
         osr = rel.get("PRETTY_NAME", "")
         os_release = release_name(rel.get("ID", ""), rel.get("VERSION_ID", ""))   # "Debian 13": what the distribution verdict is keyed by
     except OSError:
@@ -1689,7 +1727,7 @@ def identity_match(entry: dict, inv: dict):
     """
     st = IDENTITY or {}
     row = (st.get("rows") or {}).get(entry.get("cve", ""))
-    if row is None or inv.get("family") == "macos" or inv.get("os") == "project manifests":
+    if row is None or inv.get("family") in ("macos", "windows") or inv.get("os") == "project manifests":
         return None
     arts = identity_artefacts(inv)
     joins = li.join(arts, [row], st.get("aliases") or {})
@@ -1775,10 +1813,18 @@ def inventory_words(inv: dict) -> set[str]:
     return have
 
 
+def not_checked_why(entry: dict, inv: dict) -> str:
+    if inv.get("family") == "windows" and str(entry.get("vendor", "")).lower() == "microsoft":
+        return "this tool cannot tell whether this Microsoft product or Windows part is on this PC; read the advisory"
+    return "its product name has no word this tool can compare with an installed name; read the advisory"
+
+
 def not_checked(entry: dict, inv: dict) -> bool:
     """True when this entry was never actually compared: its product has no word this tool can match ('Connect Secure', 'Secure Firewall ASA'), and the vendor's own
     name, if it has a distinctive one, is installed (so the product might be here) or there is no vendor word to look for. A vendor whose name appears nowhere in the
     installed names is ruled out instead: nothing of theirs is installed."""
+    if inv.get("family") == "windows" and str(entry.get("vendor", "")).lower() == "microsoft" and not windows_reader.parts(entry, inv):
+        return True   # Windows has many parts, server roles and Store apps this tool does not read: a Microsoft CVE it cannot place is never ruled out
     if words(str(entry.get("product", "")).lower()) or entry.get("matchBasis") == "component-absent":
         return False
     vendor = words(str(entry.get("vendor", "")).lower())
@@ -1823,7 +1869,7 @@ def candidate(entry: dict, inv: dict) -> tuple[str, list[str], list[str]] | None
     if m and ident is not None and all(i.split(" ", 1)[0] in (inv.get("packages") or {}) for i in m[1]):
         entry["matchBasis"] = "lead"
         return (m[0] + "; a name match only: the identity list names other packages for this CVE", m[1], m[2])
-    if m and partial_name(entry, inv, m):
+    if m and not (inv.get("family") == "windows" and windows_reader.parts(entry, inv)) and partial_name(entry, inv, m):
         entry["matchBasis"] = "lead"
         return (m[0] + "; the product's words are only part of a longer name and its vendor is not installed", m[1], m[2])
     if m:
@@ -1931,6 +1977,10 @@ def name_candidate(entry: dict, inv: dict) -> tuple[str, list[str], list[str]] |
         parts = macos.apple_parts(entry, inv)   # NVD files this CVE under apple/macos (the system) or apple/<an installed app>
         if parts:
             return "NVD names " + ", ".join(f"apple/{p['name']}" for p in parts) + " for this CVE", [p["label"] for p in parts], [p["version"] for p in parts]
+    if inv.get("family") == "windows":
+        found = windows_reader.parts(entry, inv)   # Windows itself, Defender, Office and the programs NVD (or, in the recent list, CISA) names
+        if found:
+            return "this CVE names " + ", ".join(p["label"] for p in found), [p["label"] for p in found], [p["version"] for p in found]
     if (vendor == "linux" and product == "kernel" or "linux kernel" in product) and inv.get("family") != "macos" and inv.get("kernel"):
         # a Mac's Darwin number is not a Linux kernel number; an inventory with no kernel version (an imported one) has no running kernel to match
         return f"kernel in use is {inv['kernel']}", [f"kernel {inv['kernel']}"], [inv["kernel"]]
@@ -2179,8 +2229,8 @@ def posture_data() -> dict | None:
     try:
         fixed = env("POSTURE")
         if fixed:
-            data = json.loads(Path(fixed).read_text())
-        else:
+            data = json.loads(Path(fixed).read_text(encoding="utf-8"))
+        elif sys.platform != "win32":   # on Windows listeners are not joined to programs by name, so a label would wrongly read "no listener"
             from . import posture
             progress("[posture] reading listeners and services for the exposure labels (read only, nothing is sent)")
             data = posture.collect()
@@ -2238,7 +2288,14 @@ def impact(entry: dict, inv: dict, installed: list[str], vers: list[str]) -> dic
         w = words(prod)
         if w and all(x in have for x in w):
             nvd.append(slug)
-    vc = mac_version_check(entry, inv) if inv.get("family") == "macos" and macos_reader.apple_parts(entry, inv) else version_check(entry, vers)
+    if inv.get("family") == "windows" and windows_reader.parts(entry, inv):
+        vc = windows_reader.check(entry, inv)
+    else:
+        if inv.get("family") == "windows":   # every copy of each matched program, and a name match alone never clears the CVE
+            vers = vers + [v for n, all_ in (inv.get("copies") or {}).items() if any(s.startswith(n + " ") for s in installed) for v in all_ if v not in vers]
+        vc = mac_version_check(entry, inv) if inv.get("family") == "macos" and macos_reader.apple_parts(entry, inv) else version_check(entry, vers)
+        if inv.get("family") == "windows" and vc["verdict"] == "outside-range":
+            vc = {"verdict": "undetermined", "why": vc["why"] + "; matched by name only, so this is not shown as fixed"}
     if entry.get("matchBasis") == "lead":   # candidate() kept a name match the identity list does not support: no range is compared
         vc = {"verdict": "lead", "why": "the installed package only shares a name with the product; the identity list names other packages for this CVE, so its version says nothing"}
     out = {"installed": installed, "nvdAlsoNames": nvd[:5], "versionCheck": vc,
@@ -2436,7 +2493,7 @@ def discover(lat: Lattice, floor: str) -> list[str]:
 
 def events() -> list[dict]:
     f = OUT / "findings.jsonl"
-    return [json.loads(l) for l in f.read_text().splitlines() if l.strip()] if f.exists() else []
+    return [json.loads(l) for l in f.read_text(encoding="utf-8").splitlines() if l.strip()] if f.exists() else []
 
 
 def append(path: str, rec: dict) -> None:
@@ -2663,11 +2720,11 @@ def fail_on_exit(mode: str, imps: list[dict]) -> int:
 def cmd_run(a) -> int:
     private_dir()
     seen_f = OUT / "seen.json"
-    seen = set(json.loads(seen_f.read_text())) if seen_f.exists() else set()
+    seen = set(json.loads(seen_f.read_text(encoding="utf-8"))) if seen_f.exists() else set()
     ids = split_ids(a.cve)
     if a.cve_file:
         try:
-            lines = Path(a.cve_file).read_text().splitlines()
+            lines = Path(a.cve_file).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as err:
             print(f"cannot read --cve-file: {err}", file=sys.stderr)
             return 2
@@ -2695,7 +2752,7 @@ def cmd_run(a) -> int:
     dbg("inventory packages: " + ", ".join(f"{n} {v}" for n, v in sorted(inv["packages"].items())), file_only=True)
     inv_f = OUT / "inventory.json"
     try:
-        prev = json.loads(inv_f.read_text()) if inv_f.exists() else None
+        prev = json.loads(inv_f.read_text(encoding="utf-8")) if inv_f.exists() else None
     except ValueError:
         prev = None
     inventory_log(inv, prev, refresh=a.refresh)
@@ -2753,7 +2810,7 @@ def cmd_run(a) -> int:
             progress(f"{tag}  " + (f"CANDIDATE: {m[0]}" if m else "no installed package, snap, image or kernel matches the product"))
             nc = m is None and not_checked(e, inv)
             rows.append([cve, *cells(e), ("RECORDED" if cve in known else "LEAD" if e.get("matchBasis") == "lead" else "CANDIDATE") if m else "NOT CHECKED" if nc else "unmatch",
-                         m[0] if m else ("its product name has no word this tool can compare with an installed name; read the advisory" if nc
+                         m[0] if m else (not_checked_why(e, inv) if nc
                                          else "no package, snap, image or kernel matches" if e.get("matchBasis") != "component-absent"
                                          else "its package is installed, but not the component the flaw is in")])
             if m and cve in known:
@@ -3002,7 +3059,7 @@ def project_candidate(entry: dict, inv: dict) -> tuple[str, list[str], list[str]
 
 def load_catalogue(path: str) -> list[dict]:
     """CISA's known_exploited_vulnerabilities.json, or one JSON object per line with source_id / vendor_project / product (the shape the OCO graph keeps)."""
-    text = Path(path).read_text()
+    text = Path(path).read_text(encoding="utf-8")
     rows = []
     if text.lstrip().startswith("{") and '"vulnerabilities"' in text[:2000]:
         for v in json.loads(text).get("vulnerabilities", []):
@@ -3025,7 +3082,7 @@ def cmd_project(a) -> int:
     ids = split_ids(a.cve)
     if a.cve_file:
         try:
-            ids += split_ids(l.split("#")[0] for l in Path(a.cve_file).read_text().splitlines())
+            ids += split_ids(l.split("#")[0] for l in Path(a.cve_file).read_text(encoding="utf-8", errors="replace").splitlines())
         except OSError as err:
             print(f"cannot read --cve-file: {err}", file=sys.stderr)
             return 2
@@ -3161,7 +3218,7 @@ def cmd_project(a) -> int:
         r["name"] = names[i] if i < len(names) else Path(r["root"]).name
     tool = f"lattice-scan {__version__}"
     if a.json:
-        Path(a.json).write_text(json.dumps({"tool": tool, "on": TODAY, "projects": results}, indent=1))
+        Path(a.json).write_text(json.dumps({"tool": tool, "on": TODAY, "projects": results}, indent=1), encoding="utf-8")
     if a.csv:
         report.emit(report.to_csv(results, TODAY), a.csv)
     if a.format == "csv":
@@ -3276,7 +3333,7 @@ def read_feed(period: str = "weekly") -> dict:
         raw = http_get_bytes(FEED_URL, "the recent-CVE list")
     except LatticeUnreachable as err:
         try:
-            saved = json.loads(feed_cache_path().read_text())
+            saved = json.loads(feed_cache_path().read_text(encoding="utf-8"))
             d, at = saved["feed"], float(saved["at"])
         except (OSError, ValueError, KeyError, TypeError):
             raise err   # nothing saved: the original "could not be reached" is the answer
@@ -3339,7 +3396,7 @@ def refresh_inventory(inv: dict, full: bool = False) -> None:
     """Save the inventory (compared with the previous one in inventory.log) and show it."""
     inv_f = OUT / "inventory.json"
     try:
-        prev = json.loads(inv_f.read_text()) if inv_f.exists() else None
+        prev = json.loads(inv_f.read_text(encoding="utf-8")) if inv_f.exists() else None
     except ValueError:
         prev = None
     inventory_log(inv, prev, refresh=True)
@@ -3485,7 +3542,9 @@ def why_not(entry: dict, inv: dict) -> str:
 def feed_detail(r: dict, kind: str, inv: dict, reason: str = "") -> str:
     """A detail block for a row that came from the feed only (nothing was sent to Lattice for it): what the feed says, and why it is or is not a match."""
     prod = f"{r.get('vendor', '')} {r.get('product', '')}".strip() or "-"
-    out = [f"  {r['id']}  {prod}  [{'CISA-listed exploited, nothing here matches' if kind == 'exploited' else 'critical, not known exploited, may match: watch'}]"]
+    unplaced = kind == "exploited" and not_checked({"cve": r["id"], "vendor": r.get("vendor", ""), "product": r.get("product", "")}, inv)
+    head = "critical, not known exploited, may match: watch" if kind != "exploited" else "CISA-listed exploited, NOT CHECKED here" if unplaced else "CISA-listed exploited, nothing here matches"
+    out = [f"  {r['id']}  {prod}  [{head}]"]
     bits = []
     if r.get("added"):
         bits.append(f"listed {r['added']}")
@@ -3506,7 +3565,7 @@ def feed_detail(r: dict, kind: str, inv: dict, reason: str = "") -> str:
     if r.get("priority"):
         bits.append(f"namiq.io list priority: {r['priority']}")
     out.append("      " + "; ".join(bits))
-    out.append("      " + (f"why it is a watch: {reason}" if kind != "exploited" else "why no match: " + why_not(r, inv)))
+    out.append("      " + (f"why it is a watch: {reason}" if kind != "exploited" else "why not checked: " + not_checked_why({"vendor": r.get("vendor", "")}, inv) if unplaced else "why no match: " + why_not(r, inv)))
     out.append(f"      full detail from Lattice (one id is sent): lattice-scan --cve {r['id']}")
     return "\n".join(out)
 
@@ -3541,6 +3600,7 @@ def cmd_share(a) -> int:
     --no-feed, one request for namiq.io's public list, which carries no host data. The block goes to stdout alone; the guidance goes to stderr."""
     from . import posture, share
     stop_on_macos()
+    stop_on_windows()
     private_dir()
     inv = inventory()
     ports: list[dict] = []
@@ -3565,7 +3625,7 @@ def cmd_share(a) -> int:
         out = Path(a.all)
         lines = [f"pkg {n} {v}" for n, v in sorted(inv["packages"].items())] + [f"snap {n} {v}" for n, v in sorted(inv["snaps"].items())] + [f"image {i}" for i in sorted(inv["images"])]
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
         print(f"[share] every package, snap and image written to {out} (mode 0600); it is not part of the block", file=sys.stderr)
     print("[share] copy everything above, from LATTICE INVENTORY v1 to end, and paste it into My products in the Lattice Analyst (https://lattice.namiq.io/chat). "
@@ -3597,21 +3657,25 @@ def cmd_recent(a) -> int:
     for r in feed["exploited"]:
         entry = {"cve": r["id"], "vendor": r.get("vendor", ""), "product": r.get("product", "")}
         m = candidate(entry, inv)
-        progress(f"[recent] {r['id']}  {entry['vendor']} {entry['product']}: " + ("something installed may match, will read it from Lattice" if m else "nothing installed matches, not sent to Lattice"))
+        progress(f"[recent] {r['id']}  {entry['vendor']} {entry['product']}: " + ("something installed may match, will read it from Lattice" if m else "not checked, not sent to Lattice" if not_checked(entry, inv) else "nothing installed matches, not sent to Lattice"))
         if m:
             look.append(r["id"])
             by_id[r["id"]] = r
         elif not_checked(entry, inv):
             unchecked.append(r["id"])
-            rows.append([r["id"], *feed_cells(r), "NOT CHECKED", "its product name has no word this tool can compare with an installed name; read the advisory (not sent to Lattice)"])
+            rows.append([r["id"], *feed_cells(r), "NOT CHECKED", not_checked_why(entry, inv) + " (not sent to Lattice)"])
             details.append(feed_detail(r, "exploited", inv))
         else:
             rows.append([r["id"], *feed_cells(r), "unmatch", "no package, snap, image or kernel matches (not sent to Lattice)"])
             details.append(feed_detail(r, "exploited", inv))
     watch = 0
+    crit_unplaced = 0
     if not a.no_critical:
         for r in feed["critical"]:
-            m = candidate({"cve": r["id"], "vendor": r.get("vendor", ""), "product": r.get("product", "")}, inv)
+            entry = {"cve": r["id"], "vendor": r.get("vendor", ""), "product": r.get("product", "")}
+            m = candidate(entry, inv)
+            if not m and inv.get("family") == "windows" and not_checked(entry, inv):
+                crit_unplaced += 1
             if m:
                 watch += 1
                 rows.append([r["id"], "no", cvss_cell(r.get("cvss")), "-", "-", "-", f"{r.get('vendor', '')} {r.get('product', '')}".strip() or "-", "WATCH",
@@ -3633,7 +3697,7 @@ def cmd_recent(a) -> int:
     head = (f"recent {TODAY} ({getattr(a, 'window_name', None) or a.period}, {feed['from'] or '?'} to {feed['to'] or '?'}): {len(feed['exploited'])} exploited and {len(feed['critical'])} critical CVEs read from namiq.io "
             f"(as of {feed['asOf'] or '?'}). Checked against this host's software: exploited {considered - len(look) - len(unread) - len(unchecked)} ruled out, {len(look) + len(unread)} may match"
             + (f", {len(unchecked)} not checked (no word to compare)" if unchecked else "") + "; "
-            + (f"critical {crit - watch} ruled out, {watch} may match" if not a.no_critical else "critical not checked (--no-critical)") + ".")
+            + (f"critical {crit - watch - crit_unplaced} ruled out, {watch} may match" + (f", {crit_unplaced} not checked" if crit_unplaced else "") if not a.no_critical else "critical not checked (--no-critical)") + ".")
     if unread:
         head += f" {len(unread)} may match but were not read (--max-read {cap}); they are listed as skipped."
     if look:
@@ -3663,7 +3727,7 @@ TEMP_RECORDS = False   # set when this run keeps its records in a temporary fold
 
 def consent_load() -> dict:
     try:
-        d = json.loads((OUT / CONSENT_FILE).read_text())
+        d = json.loads((OUT / CONSENT_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return d if isinstance(d, dict) else {}
@@ -3952,6 +4016,8 @@ def receipt(inv: dict, rows: list, read: int, impacts: dict | None = None) -> di
         not_covered.append("Python packages installed by pip, uv or conda (add --python)")
     if "nodeGlobal" not in inv:
         not_covered.append("Node packages installed globally (add --node)")
+    if inv.get("family") == "windows":
+        not_covered = [not_covered[0], windows_reader.NOT_READ, "Microsoft server products, container images, and Python or Node packages", "network devices"]
     if inv.get("bundledNode"):
         by_source["bundledRuntimes"] = len(inv["bundledNode"])
     reasons: dict = {}
@@ -4106,10 +4172,36 @@ def feature_withdrawn(which: str) -> int:
     return 2
 
 
+def windows_posture_command(a) -> int:
+    from lattice_scan import posture, windows_posture
+    if getattr(a, "attack", False):
+        stop_on_windows()
+    if getattr(a, "posture_deep", False) or getattr(a, "deep", False):
+        progress("[posture] there is no deep scan on Windows yet: running the quick one")
+    d = windows_posture.collect(progress=progress)
+    progress(f"[posture] done: {len(d['ports'])} listening sockets, {len(d['observations'])} signals for a person to read")
+    text = posture.dump(d)
+    if a.json:
+        try:
+            write_private(Path(a.json), text)
+        except OSError as err:
+            print(f"cannot write {a.json}: {err}", file=sys.stderr)
+            return 2
+    print(text if a.format == "json" else windows_posture.render(d))
+    if getattr(a, "since", None) == "last" and a.format != "json" and d["portsRead"]:
+        private_dir()
+        snapshot_report(d, "posture")
+    return 0
+
+
 def cmd_posture(a) -> int:
     """What this host exposes and runs: listening ports, firewall, SSH settings, services and (--deep) processes no package owns. Read only; nothing is sent anywhere."""
     from lattice_scan import posture
     stop_on_macos()
+    if sys.platform == "win32":
+        return windows_posture_command(a)
+    if not sys.platform.startswith("linux"):
+        stop_unsupported(f"posture cannot read this system ({sys.platform}) yet.")
     deep = getattr(a, "posture_deep", False) or getattr(a, "deep", False)
     who = "root" if os.geteuid() == 0 else f"a normal user (uid {os.geteuid()})"
     progress(f"[posture] {'deep' if deep else 'quick'} scan as {who}: ports, firewall, ssh, services" + (", processes, persistence points" if deep else "")
@@ -4144,7 +4236,7 @@ def cmd_enrich(a) -> int:
         sources = ["-"]
     for f in sources:
         try:
-            text = sys.stdin.read() if f == "-" else Path(f).read_text(errors="replace")
+            text = sys.stdin.read() if f == "-" else Path(f).read_text(encoding="utf-8", errors="replace")
         except OSError as err:
             print(f"cannot read {f}: {err}", file=sys.stderr)
             return 2
@@ -4204,7 +4296,7 @@ def store_key_file(key: str) -> bool:
         return False
     private_dir(keep=True)
     fd = os.open(OUT / "key", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(key + "\n")
     os.chmod(OUT / "key", 0o600)
     return True
@@ -4270,7 +4362,7 @@ def cmd_get_key(a) -> int:
         return 1
     private_dir(keep=True)
     fd = os.open(OUT / "key", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(str(d["key"]) + "\n")
     os.chmod(OUT / "key", 0o600)
     print(f"A key was issued and stored in {OUT / 'key'} (private to this user; it is not printed, and later runs read it by themselves).\n"
@@ -4443,7 +4535,7 @@ def cmd_add(a) -> int:
 
 def stats() -> dict:
     rf = OUT / "runs.jsonl"
-    runs = [json.loads(l) for l in rf.read_text().splitlines()] if rf.exists() else []
+    runs = [json.loads(l) for l in rf.read_text(encoding="utf-8").splitlines()] if rf.exists() else []
     s = list(state().values())
     kev = [f for f in s if f.get("kind") == "kev"]
     real = [f for f in s if f["status"] not in ("not-applicable", "withdrawn")]
@@ -4595,12 +4687,16 @@ def _main() -> int:
     KEEP = a.keep or env("KEEP") == "1"
     # OCO-5837: progress goes to stderr and is on by default; --quiet or LATTICE_SCAN_PROGRESS=0 turns it off. stdout is never touched.
     PROGRESS = not getattr(a, "quiet", False) and (getattr(a, "progress", False) or env("PROGRESS") != "0")
+    if getattr(a, "report", False) or a.c != "project" and (getattr(a, "exposed", False) or getattr(a, "fail_on", "never") == "exposed"):
+        stop_on_windows()   # no report yet, and listeners are not joined to programs there: "not exposed" would be a claim nothing was read for
     if a.c is None and not (a.cve or a.cve_file or a.discover or (a.refresh and a.inventory)):
         # Nothing asked for: do what a person or an agent with no CVE id wants, the daily list (lattice-scan recent --daily). Daily, not weekly: the weekly list is
         # long, and a keyless run that has to look many entries up reaches Lattice's limit (about 20 reads an hour).
         a.c, a.period, a.no_critical = "recent", WINDOW_TO_PERIOD.get(a.period or "weekly", "weekly"), False
         progress("[discover] no command and no CVE id given: running lattice-scan --discover --weekly")
         return structured(a, cmd_recent)
+    if a.c is None and a.discover and getattr(a, "all_index", False):
+        stop_on_windows()
     if a.c is None and a.discover and getattr(a, "all_index", False) and not (a.cve or a.cve_file):
         return structured(a, cmd_all)
     if a.c is None and a.discover and not (a.cve or a.cve_file):
@@ -4623,11 +4719,11 @@ def _main() -> int:
         return cmd_share(a)
     if a.c == "inventory":
         f = OUT / "inventory.log"
-        print("".join(f.read_text().splitlines(True)[-a.n:]) if f.exists() else "no inventory logged yet", end="")
+        print("".join(f.read_text(encoding="utf-8").splitlines(True)[-a.n:]) if f.exists() else "no inventory logged yet", end="")
         return 0
     if a.c == "log":
         f = OUT / "scan.log"
-        print("".join(f.read_text().splitlines(True)[-a.n:]) if f.exists() else "no scans logged yet", end="")
+        print("".join(f.read_text(encoding="utf-8").splitlines(True)[-a.n:]) if f.exists() else "no scans logged yet", end="")
         return 0
     if a.c == "stats": print(json.dumps(stats(), indent=1)); return 0
     if a.c == "consent": return cmd_consent(a)
@@ -4643,6 +4739,10 @@ RUN_COMMAND = "scan"
 
 def main() -> int:
     """Run the command, then (if it read anything and the person has not turned it off) report that a scan ran. See report_body for the whole content."""
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):   # an old console code page must not end a scan on a character it cannot print
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="replace")
     rc = 2
     try:
         rc = _main()

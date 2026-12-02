@@ -217,6 +217,33 @@ def container_of(h: Host, pid: str, images: dict[str, str]) -> str:
     return f"container {cid[:12]}"
 
 
+PUBLISHED = re.compile(r"(\[[0-9a-fA-F:.]*\]|[0-9a-fA-F.:]*?):(\d+)(?:-(\d+))?->[\d-]+/(tcp|udp|sctp)")
+
+
+def parse_published(text: str) -> list[dict]:
+    """Ports that containers publish on the host, from `docker ps --format '{{.Image}}\t{{.Ports}}'`. A port that is only exposed inside Docker has no '->' and is left out."""
+    out: dict[tuple, dict] = {}
+    for line in text.splitlines():
+        image, _, ports = line.partition("\t")
+        for addr, lo, hi, proto in PUBLISHED.findall(ports):
+            a = addr.strip("[]") or "::"
+            loop = a == "::1" or a.startswith("127.")
+            for port in range(int(lo), min(int(hi or lo), int(lo) + 99) + 1):
+                key = (proto, port, image)
+                row = out.setdefault(key, {"proto": proto, "port": port, "image": image, "loopbackOnly": True})
+                row["loopbackOnly"] = row["loopbackOnly"] and loop
+    return sorted(out.values(), key=lambda r: (r["port"], r["proto"], r["image"]))
+
+
+def published_ports(h: Host) -> list[dict]:
+    rc, out = h.run(["docker", "ps", "--format", "{{.Image}}\t{{.Ports}}"])
+    if rc == 0:
+        return parse_published(out)
+    if rc > 0 or shutil.which("docker"):   # docker is installed and refused, timed out or is not answering: say so, an empty list would read as "none published"
+        h.unreadable.add("ports published by containers (docker did not answer this user)")
+    return []
+
+
 def docker_images(h: Host) -> dict[str, str]:
     rc, out = h.run(["docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Image}}"])
     return dict(l.split(" ", 1) for l in out.splitlines() if " " in l) if rc == 0 else {}
@@ -265,6 +292,11 @@ def listening(h: Host, owners: Owners, images: dict[str, str]) -> list[dict]:
 
 # ---------------------------------------------------------------- firewall
 
+UFW_POLICY = {"DROP": "deny", "REJECT": "reject", "ACCEPT": "allow"}
+# services that give data or control to whoever reaches them, when set up loosely: each is worth its own line when it listens on every interface
+SENSITIVE_PORTS = {21: "FTP", 23: "Telnet", 445: "SMB file sharing", 1433: "SQL Server", 2375: "Docker control without TLS", 3306: "MySQL or MariaDB", 3389: "Remote Desktop",
+                   5432: "PostgreSQL", 5900: "VNC screen sharing", 6379: "Redis", 9200: "Elasticsearch", 11211: "memcached", 27017: "MongoDB"}
+
 def firewall(h: Host) -> dict:
     """Which host firewall is on and its default for incoming traffic. Rules need root; as anyone else the manager's own service state and config are read."""
     out: dict = {"readable": h.is_root, "managers": []}
@@ -275,6 +307,9 @@ def firewall(h: Host) -> dict:
             m["enabled"] = True
         elif re.search(r"^ENABLED=no", ufw_conf, re.M):
             m["enabled"] = False
+        policy = re.search(r'^DEFAULT_INPUT_POLICY="?(\w+)', h.read("/etc/default/ufw"), re.M)   # world readable: the default is known without root
+        if policy and policy.group(1).upper() in UFW_POLICY:
+            m["defaultIncoming"] = UFW_POLICY[policy.group(1).upper()]
         if h.is_root:
             rc, txt = h.run(["ufw", "status", "verbose"])
             if rc == 0:
@@ -412,7 +447,7 @@ def processes(h: Host, owners: Owners, images: dict[str, str]) -> dict:
                 reasons.append(f"a package update replaced its program ({owners.owner(exe)}) after it started: it still runs the old version until restarted")
                 kind = "stale"
             else:
-                reasons.append("its program was deleted from disk while it runs and no package owns that path")
+                reasons.append("its program was deleted from disk while it runs" + (" and no package owns that path" if owners.manager else ""))
                 kind = "attention"
         if exe.lstrip("/").startswith("memfd:"):
             reasons.append("it runs from memory only (memfd)")
@@ -420,7 +455,7 @@ def processes(h: Host, owners: Owners, images: dict[str, str]) -> dict:
         if exe.startswith(TMP_DIRS):
             reasons.append("it runs from a temporary folder")
             kind = "attention"
-        if not p["where"] and not p["package"] and kind != "stale":
+        if owners.manager and not p["where"] and not p["package"] and kind != "stale":
             where = " (under a home folder)" if exe.startswith(("/home/", "/root/")) else ""
             if not any("no package owns" in r for r in reasons):
                 reasons.append("no package owns its program" + where)
@@ -445,7 +480,7 @@ def processes(h: Host, owners: Owners, images: dict[str, str]) -> dict:
 
 
 def persistence(h: Host, owners: Owners) -> dict:
-    out: dict = {}
+    out: dict = {} if owners.manager else {"ownershipRead": False}
     pre = h.read("/etc/ld.so.preload").strip()
     out["ldPreload"] = [l for l in pre.splitlines() if l.strip() and not l.startswith("#")]
     users = []
@@ -458,7 +493,7 @@ def persistence(h: Host, owners: Owners) -> dict:
     local_cron = []
     for f in cron:
         rel = "/" + os.path.relpath(f, str(h.base))
-        if not owners.owner(rel):
+        if owners.manager and not owners.owner(rel):
             local_cron.append(rel)
     out["cronFilesNoPackage"] = sorted(local_cron)
     rc, timers = h.run(["systemctl", "list-timers", "--all", "--no-legend", "--plain", "--no-pager"])
@@ -467,7 +502,7 @@ def persistence(h: Host, owners: Owners) -> dict:
     if True:
         rc, txt = h.run(["find", "/usr", "/opt", "/home", "/tmp", "/var/tmp", "/srv", "-xdev", "-perm", "-4000", "-type", "f"], timeout=60)
         for path in txt.splitlines():
-            if not owners.owner(path):
+            if owners.manager and not owners.owner(path):
                 suid.append(path)
     out["suidNoPackage"] = suid[:40]
     return out
@@ -475,12 +510,32 @@ def persistence(h: Host, owners: Owners) -> dict:
 
 # ---------------------------------------------------------------- the report
 
+# what a person can do about a signal; said beside it, never run by this tool
+NEXT_STEP = {
+    "listen.all-interfaces": "Check the list above: for each port you do not recognise, find its program (sudo ss -ltnup) and stop it or bind it to 127.0.0.1.",
+    "firewall.none-active": "Turn on a host firewall (on Ubuntu: allow your SSH port first, then sudo ufw enable).",
+    "firewall.default-allow": "Run: sudo ufw default deny incoming (allow your SSH port first).",
+    "ssh.password-auth": "Once key login works, set PasswordAuthentication no in sshd_config and reload sshd.",
+    "ssh.root-password-login": "Set PermitRootLogin prohibit-password (or no) in sshd_config and reload sshd.",
+    "ssh.empty-passwords": "Set PermitEmptyPasswords no in sshd_config and reload sshd.",
+    "service.local-unowned": "If you did not install it, read the unit file (systemctl cat NAME) before removing it.",
+    "process.stale-binary": "Restart the listed programs, or reboot.",
+    "process.unowned": "If you do not know the program, check where it came from before stopping it.",
+    "persist.ld-preload": "Find out what installed each library listed in /etc/ld.so.preload.",
+    "persist.extra-uid0": "Confirm who made the account; if nobody should have, treat the host as suspect and get help.",
+    "persist.suid-unowned": "Confirm each file is something you installed; remove the setuid bit from ones that should not have it.",
+    "persist.cron-unowned": "Read each file and confirm you or your software created it.",
+    "secret.local": "If it is real, replace the secret first, then remove it from the file.",
+}
+
+
 def observe(d: dict) -> list[dict]:
     """Signals for a person. Each says what was seen and why it can be harmless. None is a verdict."""
     obs: list[dict] = []
 
-    def add(level: str, topic: str, text: str, code: str = "") -> None:
-        obs.append({"level": level, "topic": topic, "text": text, "code": code})
+    def add(level: str, topic: str, text: str, code: str = "", nxt: str = "") -> None:
+        nxt = nxt or NEXT_STEP.get(code, "")
+        obs.append({"level": level, "topic": topic, "text": text, "code": code, **({"next": nxt} if nxt else {})})
     ports = d["ports"]
     wide = [p for p in ports if p["bind"] == "all interfaces"]
     fw = d["firewall"]
@@ -494,11 +549,24 @@ def observe(d: dict) -> list[dict]:
     if wide:
         names = sorted({f"{p['proto']}/{p['port']}" for p in wide if not (p["proto"] == "udp" and p["port"] >= 32768)}, key=lambda x: (x.split("/")[0], int(x.split("/")[1])))
         add("note", "ports", f"{len(names)} port(s) listen on all interfaces: {', '.join(names[:12])}{' ...' if len(names) > 12 else ''}. That is normal for a server; it matters when the firewall does not limit who can connect.", "listen.all-interfaces")
+    published = [p for p in d.get("published") or [] if not p["loopbackOnly"]]
+    if published:
+        names = sorted({f"{p['proto']}/{p['port']} ({p['image']})" for p in published})
+        add("attention" if "ufw" in active else "note", "docker", f"{len(names)} port(s) are published by containers on more than this machine: {', '.join(names[:8])}{' ...' if len(names) > 8 else ''}. "
+            "Docker writes its own firewall rules, so ufw rules usually do not block these. (It can be intended, and a network firewall may still protect them.)", "",
+            "If only this machine needs one, publish it as 127.0.0.1:PORT:PORT; otherwise limit it in the DOCKER-USER firewall chain.")
+    reachable = {p["port"] for p in wide if p["proto"] == "tcp"} | {p["port"] for p in published if p["proto"] == "tcp"}
+    from_docker = {p["port"] for p in published if p["proto"] == "tcp"}
+    for port in sorted(reachable & set(SENSITIVE_PORTS)):
+        loose = port in from_docker or not active
+        add("attention" if loose else "note", "ports", f"tcp/{port} ({SENSITIVE_PORTS[port]}, judged by the port number) is open beyond this machine"
+            + (" and published by a container, past ufw's rules." if port in from_docker else "." if loose else "; a firewall is on and may limit who connects."), "",
+            "If only this machine uses it, bind it to 127.0.0.1; if others need it, allow only their addresses in the firewall and require a password.")
     if not active:
         if d["scope"] == "root":
             add("attention", "firewall", "no host firewall is active (no ufw, firewalld or nftables service, and no nftables or iptables rules were found). A network firewall in front of this host may still protect it.", "firewall.none-active")
         else:
-            add("note", "firewall", "no firewall manager reported active, but the rules could not be read without root; run as root for the answer.")
+            add("note", "firewall", "no firewall manager reported active, but the rules could not be read without root; run as root for the answer.", "", "Run: sudo lattice-scan posture")
     else:
         for m in fw["managers"]:
             if m["name"] == "ufw" and m.get("enabled") and m.get("defaultIncoming") in ("allow",):
@@ -516,7 +584,7 @@ def observe(d: dict) -> list[dict]:
     if s.get("permitemptypasswords") == "yes":
         add("attention", "ssh", "SSH allows accounts with empty passwords.", "ssh.empty-passwords")
     for u in d["services"].get("units", []):
-        if not u["package"] and u["program"] and not u["program"].startswith(("/snap/", "/opt/")) and u["unitIsLocal"]:
+        if d.get("packageManager") != "none found" and not u["package"] and u["program"] and not u["program"].startswith(("/snap/", "/opt/")) and u["unitIsLocal"]:
             add("note", "services", f"service {u['unit']} was added locally and its program {u['program']} belongs to no package. Usual for software you installed yourself; confirm you did.", "service.local-unowned")
     pr = d.get("processes")
     if pr:
@@ -552,12 +620,16 @@ def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner
     owners = Owners(h)
     images = docker_images(h)
     d: dict = {"scope": "root" if h.is_root else "user", "level": "deep" if deep else "quick", "euid": h.euid}
+    owners.load()
+    d["packageManager"] = owners.manager or "none found"
+    if not owners.manager:
+        h.unreadable.add("which package owns each program (no dpkg, rpm or apk database), so nothing is flagged for belonging to no package")
     for name, fn in (("ports", lambda: listening(h, owners, images)), ("firewall", lambda: firewall(h)), ("ssh", lambda: sshd_config(h)),
-                     ("services", lambda: services(h, owners))):
+                     ("services", lambda: services(h, owners)), ("published", lambda: published_ports(h))):
         try:
             d[name] = fn()
         except Exception as e:  # noqa: BLE001 - one unreadable part must not hide the others
-            d[name] = {"error": f"{type(e).__name__}: {e}"} if name != "ports" else []
+            d[name] = {"error": f"{type(e).__name__}: {e}"} if name not in ("ports", "published") else []
             d.setdefault("errors", []).append(f"{name}: {type(e).__name__}")
     d["ssh"].setdefault("settings", {})
     d["firewall"].setdefault("managers", [])
@@ -574,7 +646,6 @@ def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner
             d["localSecrets"] = local_secrets.find()      # kind, place and count only: the value is dropped when it is matched and is in no file, record or report
         except Exception as e:  # noqa: BLE001 - a missing check must not hide the posture
             d.setdefault("errors", []).append(f"local secrets: {type(e).__name__}")
-    d["packageManager"] = owners.manager or "none found"
     d["unreadable"] = sorted(h.unreadable)
     d["observations"] = observe(d)
     return scrub(d)
@@ -603,7 +674,7 @@ def render(d: dict) -> str:
              f"{len([p for p in ports if p['bind'] == 'one address'])} on one address")
     L.append(f"  {'PROTO':<5} {'PORT':<6} {'ADDRESS':<16} {'PROCESS':<17} PACKAGE / WHERE")
     for p in shown[:40]:
-        who_ = p.get("package") or p.get("where") or ("no package" if p.get("exe") else "(owner not readable without root)")
+        who_ = p.get("package") or p.get("where") or (("no package" if d.get("packageManager") != "none found" else "(ownership not read)") if p.get("exe") else "(owner not readable without root)")
         L.append(f"  {p['proto']:<5} {p['port']:<6} {p['addr']:<16} {str(p.get('process', '-')):<17} {who_}")
     if len(shown) > 40:
         L.append(f"  ... {len(shown) - 40} more ports on all interfaces (--format json lists all)")
@@ -633,8 +704,9 @@ def render(d: dict) -> str:
     L.append("")
     sv = d["services"]
     if sv.get("available"):
-        loc = [u for u in sv["units"] if not u["package"] and u["program"]]
-        L.append(f"SERVICES  {sv.get('running', 0)} running, {sv.get('enabled', 0)} enabled; {len(loc)} run a program that no package owns")
+        known = d.get("packageManager") != "none found"
+        loc = [u for u in sv["units"] if known and not u["package"] and u["program"]]
+        L.append(f"SERVICES  {sv.get('running', 0)} running, {sv.get('enabled', 0)} enabled; " + (f"{len(loc)} run a program that no package owns" if known else "package ownership not read"))
         for u in loc[:15]:
             L.append(f"  {u['unit']:<34} {u['program']}" + ("  (unit file added locally)" if u["unitIsLocal"] else ""))
     else:
@@ -648,14 +720,18 @@ def render(d: dict) -> str:
     pe = d.get("persistence")
     if pe:
         L.append("")
-        L.append(f"PERSISTENCE  ld.so.preload: {len(pe['ldPreload'])}; extra uid 0 accounts: {len(pe['extraUid0Users'])}; setuid files no package owns: {len(pe['suidNoPackage'])}; "
-                 f"job files no package owns: {len(pe['cronFilesNoPackage'])}; timers: {pe['timers'] if pe['timers'] is not None else '?'}")
+        owned = pe.get("ownershipRead", True)
+        count = lambda k: str(len(pe[k])) if owned else "not read"   # noqa: E731
+        L.append(f"PERSISTENCE  ld.so.preload: {len(pe['ldPreload'])}; extra uid 0 accounts: {len(pe['extraUid0Users'])}; setuid files no package owns: {count('suidNoPackage')}; "
+                 f"job files no package owns: {count('cronFilesNoPackage')}; timers: {pe['timers'] if pe['timers'] is not None else '?'}")
     L.append("")
     L.append("FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)")
     if not d["observations"]:
         L.append("  nothing stood out in what could be read")
     for o in d["observations"]:
         L.append(f"  [{o['level']}] {o['topic']}: {o['text']}")
+        if o.get("next"):
+            L.append(f"      next: {o['next']}")
         if o.get("techniques"):
             L.append(f"      ATT&CK, relates to: {', '.join(o['techniques'])}  (from namiq.io's observation table; a reason to read, not a sign that an attack happened)")
     if d["unreadable"]:

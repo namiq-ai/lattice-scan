@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- New, first version for Windows: the host scan reads the Windows build, Microsoft Defender, Click-to-Run Office and the installed programs from the registry, and compares them with NVD's ranges. A release no range names is shown as undetermined. Nothing new is sent and nothing is run.
+- New: `posture` works on Windows (quick only): remote desktop, firewall profiles, listening ports with program names, Defender real-time protection, SMB 1 and a pending restart.
+- A Microsoft CVE the tool cannot place on a PC is listed as NOT CHECKED, never as ruled out. Every installed copy of a program is judged.
+- Fixed: record files are read and written as UTF-8 whatever the system's code page.
+- Fixed in deep `posture` without a package database: setuid and job files are shown as not read, not as zero.
+- Not on Windows yet: `--discover --all`, `--report`, `--exposed`, `posture --attack`, `inventory --share`, container images and a deep posture; they stop or say so. New and tried on hosted test machines only: treat a result as a lead.
+
+- Fixed: on a system the host scan cannot read (anything but Linux with dpkg, rpm or apk, or macOS) every CVE could be reported as ruled out although no package had been read. The scan now stops with exit 3 and says what still works.
+- New in `posture`: ufw's default for incoming traffic is read without root; ports that containers publish beyond this machine are listed, with a warning that ufw rules usually do not block them; database, remote-desktop and similar ports open beyond this machine each get their own line; signals carry a next step.
+- Fixed in `posture`: on a Linux with no dpkg, rpm or apk database, programs and services are no longer flagged for belonging to no package; the report says ownership was not read.
+
 ## 1.1.4 — 2026-11-19
 
 - Changed: the identity list bundled in the release is refreshed to generation 35 (CISA catalogue as of 2026-11-18, 415 rows); the copy in 1.1.3 was generation 8 (2026-11-10). It is used only on a first run when namiq.io cannot be reached and nothing is cached, and it is verified like a download.

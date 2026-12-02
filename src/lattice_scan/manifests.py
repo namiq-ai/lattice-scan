@@ -31,7 +31,7 @@ def _text(path: Path) -> str:
         if path.stat().st_size > MAX_BYTES:
             SKIPPED.append(f"{path.name}: larger than {MAX_BYTES // 1048576} MB, not read")
             return ""
-        return path.read_text(errors="replace")
+        return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
 MAX_BYTES = 2_000_000

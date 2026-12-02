@@ -28,7 +28,7 @@ def _os_here() -> str:
     import platform
     info: dict[str, str] = {}
     try:
-        for line in Path("/etc/os-release").read_text().splitlines():
+        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
             k, _, v = line.partition("=")
             info[k] = v.strip('"')
     except OSError:
@@ -39,7 +39,7 @@ def _os_here() -> str:
 def _os_label() -> str:
     """The host's own name for the local report ('Ubuntu 26.04.1 LTS'), read from /etc/os-release. Never part of the payload or the record, which carry the family only."""
     try:
-        for line in Path("/etc/os-release").read_text().splitlines():
+        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
             k, _, v = line.partition("=")
             if k == "PRETTY_NAME" and v.strip('"'):
                 return "a " + v.strip('"') + " system"

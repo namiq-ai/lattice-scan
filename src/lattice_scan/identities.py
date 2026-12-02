@@ -128,7 +128,7 @@ def _result(doc: dict, source: str, now: dt.datetime, note: str = "") -> dict:
 def _read_cache(folder: Path):
     """The cached list re-verified (a cache file edited on disk is refused like any other), or None."""
     try:
-        state = json.loads((folder / STATE).read_text())
+        state = json.loads((folder / STATE).read_text(encoding="utf-8"))
         return verify_document((folder / CACHE).read_bytes(), state["signature"], state["keyId"], state.get("sha256")), state
     except (OSError, ValueError, KeyError, IdentitiesRefused):
         return None
@@ -140,7 +140,7 @@ def load(folder: Path, get, now: dt.datetime | None = None, *, force: bool = Fal
     cached = _read_cache(folder)
     last_gen = -1
     try:
-        last_gen = int(json.loads((folder / STATE).read_text()).get("generation", -1))
+        last_gen = int(json.loads((folder / STATE).read_text(encoding="utf-8")).get("generation", -1))
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     if cached is not None:
