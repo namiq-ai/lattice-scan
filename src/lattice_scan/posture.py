@@ -761,6 +761,13 @@ def render(d: dict) -> str:
     if d.get("updates"):
         from . import linux_updates
         L += ["UPDATES AND ACCESS CONTROL"] + linux_updates.lines(d["updates"]) + [""]
+    if d.get("hardening"):
+        hard = d["hardening"]
+        items = hard.get("startup")
+        L.append("SET TO START BY ITSELF, ADDED ON THIS MACHINE  " + ("not read" if items is None else f"{len(items)} (read these before `score --accept startup`)"))
+        L += [f"  {i}" for i in items or []]
+        access = {True: "yes", False: "no", None: "not judged"}[hard.get("dockerAccess")]
+        L += [f"THIS ACCOUNT CAN ACT AS ROOT THROUGH DOCKER OR LXD  {access}", ""]
     s = d["ssh"]
     if not s.get("installed", True):
         L.append("SSH  no sshd_config found: no SSH server is configured here")

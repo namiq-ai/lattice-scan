@@ -79,6 +79,18 @@ class Unix(unittest.TestCase):
             self.assertIsNone(h.linux_startup(d, "/home/me", [], (-1, "")))
             self.assertEqual(len(h.linux_startup(d, "/home/me", [], (0, "# c\n@reboot /x/run\n"))), 2)
 
+    def test_what_will_be_accepted_is_in_the_posture_text(self):
+        from lattice_scan import posture
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "etc/systemd/system/mine.service")
+            p.parent.mkdir(parents=True)
+            p.write_text("a")
+            db = Path(d, "var/lib/dpkg/info/base.list")
+            db.parent.mkdir(parents=True)
+            db.write_text("/usr/bin/true\n")      # without a package database, cron files cannot be told apart and startup is "not read"
+            out = posture.collect(base=d, euid=1000, runner=lambda c, timeout=30: (1, ""), updates=True)
+            self.assertIn("/etc/systemd/system/mine.service", posture.render(out))
+
     def test_docker_group_and_unread_processes(self):
         self.assertTrue(h.docker_access((0, "me sudo docker"), False))
         self.assertFalse(h.docker_access((0, "me sudo"), False))
