@@ -13,6 +13,7 @@ import io
 import re
 
 FRESH_DAYS = 7
+SECURITY_LIST_DAYS = 45     # a supported release's security list that has not changed for longer is not believed to be the current one
 LTS_ARCH = ("amd64",)       # Debian long-term support covers only some architectures; others are not claimed
 STAMPS = ("/var/lib/apt/periodic/update-success-stamp", "/var/lib/apt/periodic/update-stamp")
 DISTRO_INFO = "/usr/share/distro-info/{}.csv"
@@ -79,7 +80,8 @@ def lists_age(h, now: float) -> int | None:
 
 
 def lowered_sources(h) -> bool:
-    """A default release, or a pin below the normal priority: apt may then leave a security update out of what it would install."""
+    """A default release, or any pin of the person's own (a high one on another source holds security versions back as surely as a low one): apt may then leave a
+    security update out of what it would install. Ubuntu Pro's shipped pins (510 on its own sources) are the one known harmless case."""
     rc, dump = h.run(["apt-config", "dump", "APT::Default-Release"])
     if rc != 0 or re.search(r'APT::Default-Release "[^"]+"', dump):
         return True
@@ -92,7 +94,8 @@ def lowered_sources(h) -> bool:
             continue
         except OSError:
             return True
-        if any(int(v) < 500 for v in re.findall(r"(?mi)^Pin-Priority:\s*(-?\d+)", text)):
+        usual = (500, 510) if f.name.startswith("ubuntu-pro-esm-") else (500,)
+        if any(int(v) not in usual for v in re.findall(r"(?mi)^Pin-Priority:\s*(-?\d+)", text)):
             return True
     return False
 
@@ -112,6 +115,7 @@ def pending(h, now: float, supported: bool | None = True) -> dict:
     why = ("the release is not shown as supported, so no waiting update proves nothing" if supported is not True else
            "the package lists are old or their age is unknown (run `apt update`)" if age is None or age > FRESH_DAYS else
            "this release's security update source is not among the package lists" if not security_lists(h) else
+           f"the security list itself is more than {SECURITY_LIST_DAYS} days old" if not any(0 <= now - p.stat().st_mtime + 86400 and now - p.stat().st_mtime <= SECURITY_LIST_DAYS * 86400 for p in security_lists(h)) else
            "a default release or a pin may keep security updates out of what apt would install" if lowered_sources(h) else
            "apt's summary could not be read" if not left else
            "some upgrades are held back, so security updates among them are not ruled out" if int(left.group(2)) else
@@ -119,7 +123,13 @@ def pending(h, now: float, supported: bool | None = True) -> dict:
     return {**base, "why": why} if why else {**base, "security": 0}
 
 
-def automatic(h) -> bool | None:
+def distro_security(origin: str) -> bool:
+    """The distribution's own security source in unattended-upgrades' settings. Ubuntu Pro's ESM lines and other makers' sources do not count."""
+    return bool(re.fullmatch(r"(\$\{distro_id\}|Ubuntu|Debian):(\$\{distro_codename\}|[a-z]+)-security", origin)
+                or (re.search(r"\b(origin|o)=(Debian|Ubuntu|\$\{distro_id\})\b", origin) and re.search(r"-security\b|label=Debian-Security", origin)))
+
+
+def automatic(h, supported: bool | None = True) -> bool | None:
     """Do security updates install by themselves: the periodic settings, an allowed security source, no all-matching blacklist, and both apt timers."""
     rc, out = h.run(["apt-config", "dump"])
     if rc != 0:
@@ -134,17 +144,25 @@ def automatic(h) -> bool | None:
         return False
     if not origins:
         return None
-    if not any("security" in o.lower() for o in origins):
+    if not any(distro_security(o) for o in origins):
         return False
     states = [h.run(["systemctl", "is-enabled", t])[1].strip() for t in ("apt-daily.timer", "apt-daily-upgrade.timer")]
     if any(s in ("masked", "disabled") for s in states):
         return False
-    return True if all(s in ("enabled", "static") for s in states) else None
+    if not all(s in ("enabled", "static") for s in states):
+        return None
+    return True if supported is True else None   # nothing shows security updates are still published for it
+
+
+def in_container(h) -> bool:
+    if any(h.p(x).exists() for x in ("/.dockerenv", "/run/.containerenv", "/run/systemd/container", "/run/host/container-manager")):
+        return True
+    return "container=" in h.read("/proc/1/environ") or bool(re.search(r"lxc|docker|kubepods", h.read("/proc/1/cgroup")))
 
 
 def access_control(h) -> tuple[bool | None, str]:
     """AppArmor enabled in the kernel, or SELinux enforcing."""
-    if h.p("/.dockerenv").exists() or h.p("/run/.containerenv").exists():
+    if in_container(h):
         return None, "inside a container: the host kernel's setting says nothing about this container"
     enforce = h.read("/sys/fs/selinux/enforce").strip()
     if enforce == "1":
@@ -163,7 +181,7 @@ def collect(h, today: str, now: float) -> dict:
     mac, said = access_control(h)
     rel = release(h, today)
     return {"manager": "apt" if apt else None, "release": rel, "pending": pending(h, now, rel["supported"]) if apt else None,
-            "automatic": automatic(h) if apt else None, "accessControl": mac, "accessControlNote": said}
+            "automatic": automatic(h, rel["supported"]) if apt else None, "accessControl": mac, "accessControlNote": said}
 
 
 def lines(u: dict) -> list[str]:

@@ -84,7 +84,8 @@ class Linux(unittest.TestCase):
         self.release_conf = ""
         self.write("/etc/apt/preferences.d/x", "Package: *\nPin: release a=resolute-security\nPin-Priority: -1\n")
         self.assertIsNone(u.pending(self.host(), now)["security"])
-        self.write("/etc/apt/preferences.d/x", "Package: *\nPin: release o=UbuntuESM\nPin-Priority: 510\n")
+        os.remove(self.d / "etc/apt/preferences.d/x")
+        self.write("/etc/apt/preferences.d/ubuntu-pro-esm-infra", "Package: *\nPin: release o=UbuntuESM\nPin-Priority: 510\n")
         self.assertEqual(u.pending(self.host(), now)["security"], 0)
         self.sim, self.rc = "", 100
         self.assertIsNone(u.pending(self.host(), now)["security"])
@@ -92,6 +93,22 @@ class Linux(unittest.TestCase):
         os.remove(self.d / SECURITY.lstrip("/"))
         self.write("/var/lib/apt/lists/download.example.org_repositories_security:_x_InRelease", "")
         self.assertIsNone(u.pending(self.host(), now)["security"])
+
+    def test_a_high_pin_or_an_old_security_list_is_not_proof(self):
+        now = time.time()
+        self.write("/etc/apt/preferences.d/mine", "Package: *\nPin: release a=resolute\nPin-Priority: 990\n")
+        self.assertIsNone(u.pending(self.host(), now)["security"])
+        os.remove(self.d / "etc/apt/preferences.d/mine")
+        self.write("/etc/apt/preferences.d/ubuntu-pro-esm-apps", "Package: *\nPin: release o=UbuntuESMApps\nPin-Priority: 510\n")
+        self.assertEqual(u.pending(self.host(), now)["security"], 0)
+        self.write("/var/lib/apt/periodic/update-success-stamp", "")
+        os.utime(self.d / SECURITY.lstrip("/"), (now - 200 * 86400,) * 2)
+        self.assertIn("security list itself", u.pending(self.host(), now)["why"])
+
+    def test_other_containers(self):
+        self.write("/sys/module/apparmor/parameters/enabled", "Y\n")
+        self.write("/run/systemd/container", "lxc\n")
+        self.assertIsNone(u.access_control(self.host())[0])
 
     def test_a_time_in_the_future_is_not_fresh(self):
         os.utime(self.d / SECURITY.lstrip("/"), (4e9 * 3, 4e9 * 3))
@@ -111,7 +128,15 @@ class Linux(unittest.TestCase):
                            ('APT::Periodic::Unattended-Upgrade "1";\nAPT::Periodic::Update-Package-Lists "1";\n', None), ('APT::Periodic::Unattended-Upgrade "0";\n', False)):
             self.auto = conf
             self.assertIs(u.automatic(self.host()), want, conf)
+        pro = good.replace('"${distro_id}:${distro_codename}-security"', '"${distro_id}ESM:${distro_codename}-infra-security"')
+        for conf in (pro, good.replace('"${distro_id}:${distro_codename}-security"', '"Example:stable-security"')):
+            self.auto = conf
+            self.assertIs(u.automatic(self.host()), False, conf)
+        self.auto = good.replace('"${distro_id}:${distro_codename}-security"', '"origin=Debian,codename=${distro_codename}-security,label=Debian-Security"')
+        self.assertIs(u.automatic(self.host()), True)
         self.auto = good
+        for supported in (False, None):
+            self.assertIsNone(u.automatic(self.host(), supported))
         for state, want in (("masked\n", False), ("", None)):
             self.timer = state
             self.assertIs(u.automatic(self.host()), want)
