@@ -350,9 +350,31 @@ def sshd_config(h: Host) -> dict:
     """Effective-looking sshd settings from the config files: the first value of a keyword wins (Include is followed), unset keywords take OpenSSH's default."""
     seen: dict[str, str] = {}
     files: list[str] = []
+    unread: list[str] = []      # files that exist and this user cannot read: what they set is unknown, and it is not "OpenSSH's default"
+    loosened: set[str] = set()  # settings a Match block turns on for some connections
+
+    def blocked(path: str) -> bool:
+        try:
+            with open(h.p(path), "rb"):
+                return False
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+
+    def matched_file(path: str) -> None:
+        if blocked(path):
+            unread.append(path)
+        for line in h.read(path).splitlines():
+            m = re.match(r"(?i)\s*(passwordauthentication|permitrootlogin)(?:\s*=\s*|\s+)\"?yes\b", line)
+            if m:
+                loosened.add(m.group(1).lower())
 
     def load(path: str, depth: int = 0) -> None:
         if depth > 4:
+            return
+        if blocked(path):
+            unread.append(path)
             return
         text = h.read(path)
         if not text:
@@ -360,37 +382,49 @@ def sshd_config(h: Host) -> dict:
         files.append(path)
         stop = False
         for raw in text.splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if not line:
+            m = re.match(r"([A-Za-z0-9]+)(?:\s*=\s*|\s+)(.*)", raw.split("#", 1)[0].strip())
+            if not m:
+                continue
+            k, v = m.group(1).lower(), m.group(2).strip().strip('"')
+            if k == "match":
+                stop = True   # settings under Match apply to some connections only: they are not the global values
                 continue
             if stop:
-                continue
-            k, _, v = line.partition(" ")
-            if not v:
-                k, _, v = line.partition("=")
-            k, v = k.lower(), v.strip().strip('"')
-            if k == "match":
-                stop = True   # settings under Match apply to some connections only; the global part has been read
+                if k == "include":
+                    for pat in v.split():
+                        for f in sorted(glob.glob(str(h.p(pat if pat.startswith("/") else "/etc/ssh/" + pat)))):
+                            matched_file("/" + os.path.relpath(f, str(h.base)))
+                elif k in ("passwordauthentication", "permitrootlogin") and v.lower() == "yes":
+                    loosened.add(k)
                 continue
             if k == "include":
                 for pat in v.split():
                     pat = pat if pat.startswith("/") else "/etc/ssh/" + pat
+                    folder = h.p(os.path.dirname(pat))
+                    if folder.is_dir() and not os.access(folder, os.R_OK | os.X_OK):
+                        unread.append(os.path.dirname(pat))
                     for f in sorted(glob.glob(str(h.p(pat)))):
                         load("/" + os.path.relpath(f, str(h.base)), depth + 1)
                 continue
             if k in SSH_KEYS and k not in seen:
                 seen[k] = v
     load("/etc/ssh/sshd_config")
+    if not files and not unread:
+        load("/usr/etc/ssh/sshd_config")   # openSUSE keeps the shipped file here
+    if not files and not unread and any(h.p(b).exists() for b in ("/usr/sbin/sshd", "/usr/bin/sshd")):
+        unread.append("the SSH server's configuration (the server is installed, no file of it was found)")
+    if unread:
+        h.unreadable.add("SSH settings in " + ", ".join(unread[:4]))
     if not files:
-        return {"files": [], "settings": {}, "setExplicitly": [], "source": "none", "installed": False}
+        return {"files": [], "settings": {}, "setExplicitly": [], "source": "none", "installed": bool(unread), "unread": unread}
     eff = {k: seen.get(k, SSH_DEFAULTS.get(k, "")) for k in SSH_KEYS if k in seen or k in SSH_DEFAULTS}
-    out = {"files": files, "settings": eff, "setExplicitly": sorted(seen), "source": "config files", "installed": True}
+    out = {"files": files, "settings": eff, "setExplicitly": sorted(seen), "source": "config files", "installed": True, "unread": unread, "loosened": sorted(loosened)}
     if h.is_root:
         rc, txt = h.run(["sshd", "-T"])
         if rc == 0:
             real = {l.split(" ", 1)[0]: l.split(" ", 1)[1] for l in txt.splitlines() if " " in l}
             out["settings"] = {k: real.get(k, eff.get(k, "")) for k in eff}
-            out["source"] = "sshd -T"
+            out["source"], out["unread"] = "sshd -T", []
     else:
         h.unreadable.add("sshd -T (the effective values, with Match blocks and defaults, need root)")
     return out

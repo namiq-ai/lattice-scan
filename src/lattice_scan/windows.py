@@ -153,6 +153,11 @@ def reboot_pending(reg) -> bool:
     return any(reg.exists(HKLM, k) is True for k in REBOOT_KEYS)
 
 
+def reboot_read(reg) -> bool:
+    """False when a restart marker may be there but cannot be opened: "no sign of one" would then not be known."""
+    return all(reg.exists(HKLM, k) is not None for k in REBOOT_KEYS)
+
+
 def collect(reg=None, progress=lambda s: None) -> dict:
     """The inventory of this PC in the shape the matcher already reads (see cli.inventory); {} when the Windows build or the installed programs cannot be read."""
     reg = reg or Registry()
