@@ -269,6 +269,8 @@ It runs the recent scan and `posture` and ends with a score out of 100 and the a
 
 ## What this host exposes and runs: `posture`
 
+On Ubuntu and Debian, `posture` also reports whether the release is still supported (from the distribution's table on the machine), how many security updates wait (apt's simulation over the lists already there: nothing is refreshed or installed), whether they install by themselves, and AppArmor or SELinux.
+
 `lattice-scan posture` looks at the machine itself, beyond what is installed. It only reads, changes and installs nothing, and sends nothing anywhere. It reports **signals for a person to read, not verdicts**: each says why it can be harmless, and the tool still does not detect incidents or decide that a host is compromised.
 
 ```bash

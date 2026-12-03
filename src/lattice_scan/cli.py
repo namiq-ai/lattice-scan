@@ -4402,7 +4402,7 @@ def cmd_score(a, scan_args) -> int:
             more = score.windows(post)
             shown = windows_posture.render(post)
         elif sys.platform.startswith("linux"):
-            post = posture.collect()
+            post = posture.collect(updates=True)
             more = score.linux(post, *linux_restart())
             shown = posture.render(post)
         else:
@@ -4440,7 +4440,7 @@ def cmd_posture(a) -> int:
     who = "root" if os.geteuid() == 0 else f"a normal user (uid {os.geteuid()})"
     progress(f"[posture] {'deep' if deep else 'quick'} scan as {who}: ports, firewall, ssh, services" + (", processes, persistence points" if deep else "")
              + ("" if os.geteuid() == 0 else "; what needs root will be listed, not guessed"))
-    d = posture.collect(deep=deep, secrets=True)
+    d = posture.collect(deep=deep, secrets=True, updates=True)
     rc = 0
     if getattr(a, "attack", False):
         rc = attack_techniques(a, d)

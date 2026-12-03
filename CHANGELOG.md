@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: on Linux, `posture` and `score` report release support, waiting security updates, automatic security updates and AppArmor or SELinux, read without sudo. A count of no waiting updates is believed only from recent package lists that include a security source with nothing held back.
+
 - New: `score` runs the recent scan and posture together and gives one score out of 100 with the actions that raise it. Unread checks earn nothing; where checks are not built for a system the score is partial and unlabelled. Computed locally, in nothing that is sent.
 
 - Windows: the scan and `posture` say when the build is older than a published security update, or the release is no longer supported (judged on the PC from a table shipped with the tool; a build that is not older is never called up to date). `posture` also shows the day of the last cumulative update and the antivirus products Windows Security reports, read with one fixed PowerShell query.

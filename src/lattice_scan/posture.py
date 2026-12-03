@@ -37,7 +37,7 @@ def run(cmd: list[str], timeout: int = 30) -> tuple[int, str]:
     if not shutil.which(cmd[0]):
         return -1, ""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C.UTF-8", "LANGUAGE": "C"})   # outputs are read, so never translated
     except (OSError, subprocess.TimeoutExpired):
         return -1, ""
     return p.returncode, p.stdout
@@ -570,6 +570,12 @@ def observe(d: dict) -> list[dict]:
     def add(level: str, topic: str, text: str, code: str = "", nxt: str = "") -> None:
         nxt = nxt or NEXT_STEP.get(code, "")
         obs.append({"level": level, "topic": topic, "text": text, "code": code, **({"next": nxt} if nxt else {})})
+    u = d.get("updates") or {}
+    if (u.get("release") or {}).get("supported") is False:
+        add("attention", "updates", f"{u['release']['label']} no longer receives updates: {u['release']['note']}.", "", "Move to a supported release.")
+    n = (u.get("pending") or {}).get("security")
+    if n:
+        add("attention", "updates", f"{n} security update(s) are waiting to be installed.", "", "Install them (for example `sudo apt update && sudo apt upgrade`).")
     ports = d["ports"]
     wide = [p for p in ports if p["bind"] == "all interfaces"]
     fw = d["firewall"]
@@ -649,7 +655,7 @@ def observe(d: dict) -> list[dict]:
     return obs
 
 
-def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner=None, secrets: bool = False) -> dict:
+def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner=None, secrets: bool = False, updates: bool = False) -> dict:
     h = Host(base, euid, runner)
     owners = Owners(h)
     images = docker_images(h)
@@ -680,6 +686,12 @@ def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner
             d["localSecrets"] = local_secrets.find()      # kind, place and count only: the value is dropped when it is matched and is in no file, record or report
         except Exception as e:  # noqa: BLE001 - a missing check must not hide the posture
             d.setdefault("errors", []).append(f"local secrets: {type(e).__name__}")
+    if updates:                                      # the posture and score commands ask for it: apt's simulation takes seconds, and a scan's labels have no use for it
+        try:
+            from . import linux_updates
+            d["updates"] = linux_updates.collect(h, *linux_updates.today_and_now())
+        except Exception as e:  # noqa: BLE001
+            d.setdefault("errors", []).append(f"updates: {type(e).__name__}")
     d["unreadable"] = sorted(h.unreadable)
     d["observations"] = observe(d)
     return scrub(d)
@@ -727,6 +739,9 @@ def render(d: dict) -> str:
     if "iptables" in fw:
         L.append(f"  iptables: {fw['iptables']['rules']} rule(s)" + (f", INPUT policy {fw['iptables']['inputPolicy']}" if fw["iptables"].get("inputPolicy") else ""))
     L.append("")
+    if d.get("updates"):
+        from . import linux_updates
+        L += ["UPDATES AND ACCESS CONTROL"] + linux_updates.lines(d["updates"]) + [""]
     s = d["ssh"]
     if not s.get("installed", True):
         L.append("SSH  no sshd_config found: no SSH server is configured here")
