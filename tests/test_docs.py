@@ -21,6 +21,7 @@ class Manual(unittest.TestCase):
         defined = set(re.findall(r'"(--[a-z][a-z-]+)"', SOURCE)) | {"--version", "--help"}
         defined |= {f"--{f}" for f in ("name", "position", "company", "email", "purpose")}     # get-key builds these in a loop
         defined |= {"--show-keys", "--marketplace"}                                             # gpg's and Claude Code's, shown beside our commands
+        defined |= {"--upgrade", "--force-reinstall"}                                           # pip's, in the Windows install steps
         bad = []
         for name in ("README.md", "skills/lattice-scan/SKILL.md"):
             for n, line in enumerate((ROOT / name).read_text().splitlines(), 1):
