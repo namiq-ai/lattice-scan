@@ -148,10 +148,31 @@ def linux_firewall(fw: dict) -> bool | None:
 
 
 def linux(post: dict, restart: bool | None, restart_built: bool = True) -> tuple[list[dict], list[tuple[int, str]]]:
-    c = [unbuilt("updates", "support", 10, "distribution release support"), unbuilt("updates", "current", 15, "pending security updates")]
+    u = post.get("updates")
+    caps: list[tuple[int, str]] = []
+    rel = (u or {}).get("release") or {}
+    c = [judged("updates", "support", 10, rel.get("supported"), f"the release is supported ({rel.get('note', '')})", f"the release is no longer supported ({rel.get('note', '')})",
+                "release support was not established" + (f": {rel['note']}" if rel.get("note") else ""), "Move to a supported release, or confirm its extended support")]
+    p = (u or {}).get("pending")
+    if u is not None and u.get("manager") != "apt":
+        c.append(unbuilt("updates", "current", 15, "pending security updates without apt"))
+    else:
+        n = (p or {}).get("security")
+        c.append(judged("updates", "current", 15, None if n is None else n == 0, "no security update is waiting", f"{n} security update(s) are waiting",
+                        "pending security updates were not established" + (f": {p['why']}" if p and p.get("why") else ""), "Refresh the package lists and install the security updates"))
+        if n:
+            caps.append((CAP_UPDATES, "behind on updates or on an unsupported release"))
+    if rel.get("supported") is False and not caps:
+        caps.append((CAP_UPDATES, "behind on updates or on an unsupported release"))
     c.append(judged("updates", "restart", 5, None if restart is None else not restart, "no restart is pending", "a restart is pending",
                     "whether a restart is pending could not be established", "Restart the machine") if restart_built else unbuilt("updates", "restart", 5, "pending restart"))
-    c += [unbuilt("protection", "autoupdates", 10, "automatic security updates"), unbuilt("protection", "mac", 5, "AppArmor or SELinux")]
+    if u is not None and u.get("manager") != "apt":
+        c.append(unbuilt("protection", "autoupdates", 10, "automatic security updates without apt"))
+    else:
+        c.append(judged("protection", "autoupdates", 10, (u or {}).get("automatic"), "security updates install by themselves", "security updates do not install by themselves",
+                        "whether security updates install by themselves was not established", "Turn on unattended upgrades (`sudo dpkg-reconfigure unattended-upgrades`)"))
+    note = (u or {}).get("accessControlNote", "")
+    c.append(judged("protection", "mac", 5, (u or {}).get("accessControl"), note, note, "AppArmor or SELinux could not be read", "Turn on AppArmor or set SELinux to enforcing"))
     c.append(judged("exposure", "firewall", 7, linux_firewall(post.get("firewall") or {}), "a host firewall that filters incoming connections is on",
                     "the host firewall is off, or lets every incoming connection in", "no firewall rules could be established (they need root)",
                     "Turn on a host firewall that denies incoming by default (for example `sudo ufw enable`, after allowing what you need)"))
@@ -186,7 +207,7 @@ def linux(post: dict, restart: bool | None, restart_built: bool = True) -> tuple
                     "the SSH settings could not all be read, or a Match block allows it", "Set `PermitRootLogin no`"))
     c += [unbuilt("hardening", "docker", 4, "accounts with root through Docker"), unbuilt("hardening", "unowned", 4, "running programs no package owns"),
           unbuilt("hardening", "startup", 3, "startup entries")]
-    return c, []
+    return c, caps
 
 
 def other_system(name: str) -> tuple[list[dict], list[tuple[int, str]]]:
