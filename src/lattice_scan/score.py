@@ -76,6 +76,8 @@ def windows(post: dict) -> tuple[list[dict], list[tuple[int, str]]]:
     caps: list[tuple[int, str]] = []
     up = post.get("updateStatus") or {}
     behind, support = up.get("behind"), up.get("support")
+    if support == "ended" and behind is False:
+        behind = None      # nothing newer exists for a release that gets no updates: that is not "current"
     c.append(judged("updates", "support", 10, {"ok": True, "ended": False}.get(support), "the Windows release is supported (or receives extended updates)",
                     "the Windows release is no longer supported", "support or ESU enrollment could not be established", "Move to a supported release, or enroll in Extended Security Updates"))
     c.append(judged("updates", "current", 15, None if behind is None else not behind, "the build is not older than the newest update this version knows",
@@ -207,6 +209,40 @@ def linux(post: dict, restart: bool | None, restart_built: bool = True) -> tuple
                     "the SSH settings could not all be read, or a Match block allows it", "Set `PermitRootLogin no`"))
     c += [unbuilt("hardening", "docker", 4, "accounts with root through Docker"), unbuilt("hardening", "unowned", 4, "running programs no package owns"),
           unbuilt("hardening", "startup", 3, "startup entries")]
+    return c, caps
+
+
+# ---------------------------------------------------------------- macOS
+
+def macos(post: dict) -> tuple[list[dict], list[tuple[int, str]]]:
+    up = post.get("updateStatus") or {}
+    behind, support = up.get("behind"), up.get("support")
+    if support is False and behind is False:
+        behind = None      # nothing newer exists for a release that gets no updates: that is not "current"
+    c = [judged("updates", "support", 10, support, "this macOS version still gets security releases", "this macOS version no longer gets security releases",
+                "whether this macOS version still gets security releases was not established", "Move to a newer macOS"),
+         judged("updates", "current", 15, None if behind is None else not behind, "macOS is not older than the newest security release this version knows", "macOS is behind on updates",
+                "the macOS release could not be compared", "Install the update in Software Update"),
+         unbuilt("updates", "restart", 5, "pending restart")]
+    caps = [(CAP_UPDATES, "behind on updates or on an unsupported release")] if behind or support is False else []
+    c.append(judged("protection", "gatekeeper", 7, post.get("gatekeeper"), "Gatekeeper is on", "Gatekeeper is off", "Gatekeeper could not be read", "Turn Gatekeeper on in Privacy & Security"))
+    c.append(judged("protection", "sip", 8, post.get("sip"), "System Integrity Protection is on", "System Integrity Protection is off", "System Integrity Protection could not be read",
+                    "Turn it on from macOS Recovery with `csrutil enable`"))
+    on = [m.get("enabled") for m in (post.get("firewall") or {}).get("managers", [])]
+    c.append(judged("exposure", "firewall", 7, on[0] if on else None, "the application firewall is on", "the application firewall is off", "the firewall state could not be read", "Turn the firewall on"))
+    read = bool(post.get("portsRead"))
+    wide = {p["port"] for p in post.get("ports") or [] if p.get("bind") == "all interfaces"}
+    remote = sorted(wide & {22, 5900})
+    c.append(judged("exposure", "remote", 4, None if not read else not remote, "nothing listens for Remote Login or Screen Sharing", "Remote Login or Screen Sharing is on",
+                    "listening ports could not be read", "Turn them off in General > Sharing if you do not use them"))
+    c.append(risky_ports(post, read))
+    c.append(unbuilt("exposure", "listeners", 2, "unfamiliar listening programs"))
+    c.append(judged("hardening", "filevault", 4, post.get("filevault"), "FileVault is on", "FileVault is off", "FileVault could not be read", "Turn FileVault on"))
+    login, admin = post.get("autoLogin"), post.get("administrator")
+    c.append(judged("hardening", "autologin", 4, None if login is None else not login, "automatic login is off", "automatic login is on", "automatic login could not be read", "Turn automatic login off"))
+    c.append(judged("hardening", "admin", 4, None if admin is None else not admin, "this account is not an administrator", "this account is an administrator",
+                    "whether this account is an administrator was not read", "Use a standard account day to day"))
+    c.append(unbuilt("hardening", "startup", 3, "login and startup items"))
     return c, caps
 
 

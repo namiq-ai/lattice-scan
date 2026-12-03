@@ -61,6 +61,10 @@ class Model(unittest.TestCase):
         self.assertLessEqual(run(GOOD_WIN, [finding("in-range", True)])["score"], 60)
         self.assertEqual(run({**GOOD_WIN, "antivirus": None})["caps"], [])
 
+    def test_an_ended_release_earns_no_current_points(self):
+        c = {x["key"]: x for x in s.windows({**GOOD_WIN, "updateStatus": {"behind": False, "support": "ended"}})[0]}
+        self.assertEqual((c["current"]["state"], c["support"]["state"]), ("unknown", "fail"))
+
     def test_never_worded_as_safe(self):
         for r in (run(GOOD_WIN), run({}, None), run({}, [], lambda p: s.linux(p, None))):
             text = s.render(r).lower()

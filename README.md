@@ -22,7 +22,7 @@ portable programs are not read, and a Microsoft CVE the tool cannot place is lis
 has been tried on hosted test machines only: treat a result as a lead. On a Mac the tool reads the operating system version, the apps in /Applications and
 /System/Applications, and the Homebrew Cellar folder names, all from files; it never runs `brew` and never opens a folder macOS protects with a permission
 dialog. For a Mac, a fix is judged per macOS release: Apple lists fixes only for the releases it still patches, so an older release, or a Mac with a
-background security improvement letter such as `(a)`, is reported as "undetermined", never as fixed. `--discover --all`, `posture` and `inventory --share` do not read a Mac yet
+background security improvement letter such as `(a)`, is reported as "undetermined", never as fixed. `posture` reports the macOS release, Gatekeeper, System Integrity Protection, the application firewall, listening TCP ports, FileVault, automatic login and administrator use, without sudo. `--discover --all`, `posture --attack` and `inventory --share` do not read a Mac yet
 and stop with a message and exit 3. macOS support is new and has been tried on hosted test machines only: treat a result as a lead, and tell us what you see.
 
 **On Windows.** You need Python 3.9 or newer. Check with `py --version`; to install it, run `winget install Python.Python.3.13` and open a new window. Windows support starts with version 1.2.0.
