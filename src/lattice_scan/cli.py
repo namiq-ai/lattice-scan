@@ -2252,7 +2252,7 @@ def posture_data() -> dict | None:
         fixed = env("POSTURE")
         if fixed:
             data = json.loads(Path(fixed).read_text(encoding="utf-8"))
-        elif sys.platform != "win32":   # on Windows listeners are not joined to programs by name, so a label would wrongly read "no listener"
+        elif sys.platform not in ("win32", "darwin"):   # on Windows and macOS listeners are not joined to programs by name, so a label would wrongly read "no listener"
             from . import posture
             progress("[posture] reading listeners and services for the exposure labels (read only, nothing is sent)")
             data = posture.collect()
@@ -2264,8 +2264,9 @@ def posture_data() -> dict | None:
 
 def with_exposure(imp: dict, installed: list[str], inv: dict) -> dict:
     from . import exposure
-    if sys.platform == "win32":
-        imp["exposure"] = {"class": "unknown", "text": "not labelled on Windows yet: run posture to see the listening ports", "listeners": []}
+    if sys.platform in ("win32", "darwin"):
+        system = "Windows" if sys.platform == "win32" else "macOS"
+        imp["exposure"] = {"class": "unknown", "text": f"not labelled on {system} yet: run posture to see the listening ports", "listeners": []}
         return imp
     imp["exposure"] = exposure.label(installed, inv["packages"], posture_data() if any(not s.startswith("container image ") for s in installed) else None)
     return imp
@@ -2921,8 +2922,8 @@ def cmd_run(a) -> int:
     detail_files(inv)
     from . import exposure as _e2
     cov = _e2.coverage(posture_data())
-    if inv.get("family") == "windows":
-        print(f"COVERAGE: exposure labels are not built for Windows yet; run {command()} posture to see the listening ports.")
+    if inv.get("family") in ("windows", "macos"):
+        print(f"COVERAGE: exposure labels are not built for {'Windows' if inv['family'] == 'windows' else 'macOS'} yet; run {command()} posture to see the listening ports.")
     elif not cov["read"]:
         print("COVERAGE: the running layer (listeners, services) could not be read, so no exposure label was given.")
     elif cov["deep"]:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import plistlib
+import re
 import subprocess
 from pathlib import Path
 
@@ -49,6 +50,8 @@ def release(version: str, today: str) -> dict:
     if v is None:
         return {"behind": None, "supported": None, "lines": ["The macOS version could not be read."]}
     line = v[0]
+    if line == 10 and v[1] >= 16:
+        return {"behind": None, "supported": None, "lines": [f"macOS reports the compatibility version {version}: the real release was not read."]}
     age = (dt.date.fromisoformat(today) - dt.date.fromisoformat(TABLE_DATE)).days
     stale = age > STALE_AFTER
     lines, behind = [], None
@@ -70,6 +73,8 @@ def release(version: str, today: str) -> dict:
         lines.append(f"macOS {line} has had no recent security release: move to a newer macOS.")
     else:
         supported = None
+    if supported is not True and behind is False:
+        behind = None      # nothing shows newer releases are still made for it: that is not "current"
     if stale:
         lines.append(f"The release table in this version is {age} days old: upgrade lattice-scan.")
         behind = None if behind is False else behind
@@ -106,6 +111,17 @@ def _says(runner, cmd: list[str], on: str, off: str) -> bool | None:
     return True if rc == 0 and on in low else None
 
 
+def disk_encryption(runner) -> bool | None:
+    """FileVault on and finished. Encrypting, decrypting or waiting for a restart is neither on nor off."""
+    rc, out = runner([FDESETUP, "status"])
+    low = out.lower()
+    if re.search(r"in progress|restart|deferred", low):
+        return None
+    if "filevault is off" in low:
+        return False
+    return True if rc == 0 and "filevault is on" in low else None
+
+
 def auto_login(root: str = "") -> bool | None:
     path = Path(root + LOGIN_WINDOW) if root else Path(LOGIN_WINDOW)
     try:
@@ -136,15 +152,16 @@ def collect(runner=run, root: str = "", today: str = "", progress=lambda s: None
     gatekeeper = _says(runner, [SPCTL, "--status"], "assessments enabled", "assessments disabled")
     sip = _says(runner, [CSRUTIL, "status"], "status: enabled.", "status: disabled")
     firewall = _says(runner, [FIREWALL, "--getglobalstate"], "firewall is enabled", "firewall is disabled")
-    filevault = _says(runner, [FDESETUP, "status"], "filevault is on", "filevault is off")
+    filevault = disk_encryption(runner)
     login, administrator = auto_login(root), admin()
     wide = {p["port"] for p in ports if p["bind"] == "all interfaces"}
+    reachable_remote = {p["port"] for p in ports if p["bind"] != "loopback only"} & {22, 5900}
     obs: list[dict] = []
 
     def add(level: str, topic: str, text: str, nxt: str) -> None:
         obs.append({"level": level, "topic": topic, "text": text, "code": "", "next": nxt})
     if rel["behind"] or rel["supported"] is False:
-        add("attention", "updates", " ".join(rel["lines"]).replace(" " + CHECK, ""), CHECK)
+        add("attention", "updates", " ".join(rel["lines"]).replace(" " + CHECK, ""), CHECK if rel["behind"] else "Move to a newer macOS.")
     if gatekeeper is False:
         add("attention", "gatekeeper", "Gatekeeper is off: apps are not checked before they run.", "System Settings > Privacy & Security: allow only App Store and identified developers.")
     if sip is False:
@@ -152,12 +169,12 @@ def collect(runner=run, root: str = "", today: str = "", progress=lambda s: None
     if firewall is False:
         add("note", "firewall", "The macOS application firewall is off.", "System Settings > Network > Firewall: turn it on.")
     if filevault is False:
-        add("attention", "filevault", "FileVault is off: the disk can be read by someone who has the Mac.", "System Settings > Privacy & Security > FileVault: turn it on.")
+        add("attention", "filevault", "FileVault is off: the data on the disk is not protected by your password.", "System Settings > Privacy & Security > FileVault: turn it on.")
     if login:
         add("attention", "login", "Automatic login is on: starting the Mac gives access without a password.", "System Settings > Users & Groups: turn automatic login off.")
-    for port in sorted(wide & set(posture.SENSITIVE_PORTS) | wide & {22}):
+    for port in sorted(wide & set(posture.SENSITIVE_PORTS) | reachable_remote):
         name = "Remote Login (SSH)" if port == 22 else posture.SENSITIVE_PORTS[port]
-        add("note", "ports", f"tcp/{port} ({name}, judged by the port number) listens on all interfaces.", "If no other computer needs it, turn it off in System Settings > General > Sharing.")
+        add("note", "ports", f"tcp/{port} ({name}, judged by the port number) listens {'on all interfaces' if port in wide else 'for other computers on one address'}.", "If no other computer needs it, turn it off in System Settings > General > Sharing.")
     unread = [what for what, v in (("whether Gatekeeper is on", gatekeeper), ("whether System Integrity Protection is on", sip), ("the firewall state", firewall),
                                    ("whether FileVault is on", filevault), ("whether automatic login is on", login), ("whether this account is an administrator", administrator)) if v is None]
     if not ports_read:

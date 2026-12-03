@@ -91,5 +91,33 @@ class Posture(unittest.TestCase):
         self.assertIsNone(p["sip"])
 
 
+class Reviewed(unittest.TestCase):
+    def test_remote_login_on_one_address_is_on(self):
+        out = {**GOOD, "netstat": "tcp4 0 0 192.0.2.10.22 *.* LISTEN\n"}
+        with tree() as d:
+            p = mp.collect(runner(out), d, DAY, admin=lambda: False)
+        self.assertEqual({x["key"]: x for x in score.macos(p)[0]}["remote"]["state"], "fail")
+        self.assertTrue(any("Remote Login" in o["text"] for o in p["observations"]))
+
+    def test_versions_that_cannot_be_current(self):
+        self.assertIsNone(mp.release("14.8.9", DAY)["behind"])
+        r = mp.release("10.16", DAY)
+        self.assertEqual((r["behind"], r["supported"]), (None, None))
+        with tree("13.7.8") as d:
+            o = [x for x in mp.collect(runner(GOOD), d, DAY, admin=lambda: False)["observations"] if x["topic"] == "updates"]
+        self.assertEqual(o[0]["next"], "Move to a newer macOS.")
+
+    def test_unfinished_encryption_is_not_on(self):
+        for text in ("FileVault is On.\nEncryption in progress: Percent completed = 3\n", "FileVault is On, but needs to be restarted to finish.\n",
+                     "FileVault is Off.\nDeferred enablement appears to be active.\n"):
+            self.assertIsNone(mp.disk_encryption(runner({"fdesetup": text})), text)
+
+    def test_unread_ports_are_not_a_snapshot_of_none(self):
+        from lattice_scan import snapshot
+        with tree() as d:
+            p = mp.collect(runner({}, -1), d, DAY, admin=lambda: False)
+        self.assertIsNone(snapshot.build(DAY, "t", "x", p, {})["listeners"])
+
+
 if __name__ == "__main__":
     unittest.main()

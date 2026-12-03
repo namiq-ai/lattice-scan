@@ -22,7 +22,7 @@ def build(on: str, at: str, inv_hash: str, post: dict | None, findings: dict[str
     if post is None:
         return snap
     snap["scope"], snap["deep"] = post.get("scope"), post.get("level") == "deep"
-    snap["listeners"] = sorted({f"{p.get('proto')}/{p.get('port')} {p.get('bind')} {p.get('package') or p.get('process') or '?'}" for p in post.get("ports") or [] if isinstance(p, dict)})
+    snap["listeners"] = None if post.get("portsRead") is False else sorted({f"{p.get('proto')}/{p.get('port')} {p.get('bind')} {p.get('package') or p.get('process') or '?'}" for p in post.get("ports") or [] if isinstance(p, dict)})
     units = (post.get("services") or {}).get("units")
     snap["services"] = sorted({u["unit"] for u in units if isinstance(u, dict) and u.get("unit")}) if (post.get("services") or {}).get("available") else None
     st = (post.get("ssh") or {}).get("settings")

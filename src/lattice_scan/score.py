@@ -232,7 +232,7 @@ def macos(post: dict) -> tuple[list[dict], list[tuple[int, str]]]:
     c.append(judged("exposure", "firewall", 7, on[0] if on else None, "the application firewall is on", "the application firewall is off", "the firewall state could not be read", "Turn the firewall on"))
     read = bool(post.get("portsRead"))
     wide = {p["port"] for p in post.get("ports") or [] if p.get("bind") == "all interfaces"}
-    remote = sorted(wide & {22, 5900})
+    remote = sorted({p["port"] for p in post.get("ports") or [] if p.get("bind") != "loopback only"} & {22, 5900})
     c.append(judged("exposure", "remote", 4, None if not read else not remote, "nothing listens for Remote Login or Screen Sharing", "Remote Login or Screen Sharing is on",
                     "listening ports could not be read", "Turn them off in General > Sharing if you do not use them"))
     c.append(risky_ports(post, read))
