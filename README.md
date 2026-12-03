@@ -33,7 +33,7 @@ py -m lattice_scan
 py -m lattice_scan posture
 ```
 
-Use `py -m lattice_scan` if the `lattice-scan` command is not found. Until 1.2.0 is released, install from the source archive instead: `py -m pip install --force-reinstall https://github.com/namiq-ai/lattice-scan/archive/main.zip`
+Use `py -m lattice_scan` if the `lattice-scan` command is not found.
 
 On Debian and Ubuntu, from the signed apt repository:
 
