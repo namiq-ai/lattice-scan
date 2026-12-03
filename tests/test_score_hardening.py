@@ -61,7 +61,9 @@ class Rules(unittest.TestCase):
             self.assertEqual(len(set(first)), 2)
             Path(d, "one", "a.bat").write_text("changed")
             self.assertNotEqual(first, h.windows_startup(Reg({}), [("this user", f"{d}/one"), ("all users", f"{d}/two")]))
-        self.assertEqual(len({label for _, _, label in h.RUN_KEYS}), 3)
+        run = Reg({(path, "U"): "same" for _, path, _ in h.RUN_KEYS})
+        items = h.windows_startup(run, [])
+        self.assertEqual(len(items), len(set(items)))
 
 
 class Windows(unittest.TestCase):
@@ -121,6 +123,25 @@ class Unix(unittest.TestCase):
             if os.geteuid() != 0:
                 os.chmod(real, 0)
                 self.assertIsNone(h.linux_startup(d, "/home/me", [], none))
+
+    def test_odd_names_closed_drop_ins_and_leftover_links(self):
+        with tempfile.TemporaryDirectory() as d:
+            job = Path(d, "etc/cron.d/job[1]")
+            job.parent.mkdir(parents=True)
+            job.write_text("x")
+            gone = Path(d, "etc/systemd/system/gone.service")
+            gone.parent.mkdir(parents=True)
+            gone.symlink_to("/opt/none.service")
+            got = h.linux_startup(d, "/home/me", ["/etc/cron.d/job[1]"], (1, "no crontab for me"))
+            self.assertTrue(any("job[1]" in i for i in got) and any("[missing]" in i for i in got), got)
+            closed = Path(d, "etc/systemd/system/a.service.d")
+            closed.mkdir()
+            if os.geteuid() != 0:
+                os.chmod(closed, 0)
+                try:
+                    self.assertIsNone(h.linux_startup(d, "/home/me", [], (1, "no crontab for me")))
+                finally:
+                    os.chmod(closed, 0o700)
 
     def test_no_readable_process_is_not_all_owned(self):
         from lattice_scan import posture
