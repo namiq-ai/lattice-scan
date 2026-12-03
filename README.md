@@ -258,12 +258,18 @@ After a quick scan the tool prints one line on stderr saying how many local imag
 ```bash
 lattice-scan score              # Windows: py -m lattice_scan score
 lattice-scan score --details    # with the full scan and posture text
+lattice-scan score --deep       # every local image and, on Linux, the deep posture (minutes)
+lattice-scan score --max-read 100 --json result.json
+lattice-scan score --min-score 70      # exit 1 under 70, for scripts
 lattice-scan score --accept startup    # after you have read them: record startup entries as reviewed (also: listeners, on Windows)
 ```
 
 It runs the recent scan and `posture` and ends with a score out of 100 and the actions that raise it. Areas: updates and support 30, known exploited flaws 25, platform protection 15, exposure 15, hardening 15.
 
 - A check that could not be read earns nothing; what it could add is shown.
+- On Linux it also lists **signals to review** that count in no points: `/etc/ld.so.preload` entries, extra accounts with user id 0, setuid files no package owns, running programs that stand out, SSH empty passwords, and secret-looking values in command lines or shell history (kind and place only). A score with such a signal carries no good or bad label.
+- `--min-score` compares the confirmed score. A run whose scan did not finish exits 3.
+- The general options may be written before or after a command that uses them; a command's own options go after it. One that does not apply stops the run and says where it belongs.
 - Where a check is not built for your system yet, you get a **partial score** over the checkable points, with no good or bad label.
 - The score is held at 40 or less with no antivirus on (Windows), 50 when behind on updates or unsupported, 60 with an affected flaw past CISA's patch date.
 - It is computed on your machine and is in nothing that is sent. The scan part sends what `recent` sends, and also reads again, by id, the findings already open in your records (within the same read cap, with the same fields for matched packages). Such a reading clears a finding only when it covers everything the finding was ever recorded with; otherwise it stays unconfirmed until you `resolve` it. A score is not proof that a machine cannot be attacked.

@@ -837,6 +837,7 @@ from lattice_scan import lattice_version as lv  # noqa: E402   # the one impleme
 from lattice_scan import lattice_identity as li  # noqa: E402   # the identity join: an installed package meets a CVE through its package identity
 from lattice_scan import identities as identity_list  # noqa: E402   # the signed list of package identities per exploited CVE
 from lattice_scan import pyenv  # noqa: E402   # Python packages installed outside the OS package manager (--python)
+from lattice_scan import options  # noqa: E402   # where an option may be written, and refusing one a command does not use
 from lattice_scan import nodeenv  # noqa: E402   # Node packages installed globally (--node)
 from lattice_scan import scan_record  # noqa: E402   # the record a report request would send, and the switch for its accuracy fields
 
@@ -4493,6 +4494,10 @@ def cmd_score(a, scan_args) -> int:
     from . import hardening, posture, score
     if a.accept:
         return accept_reviewed(a.accept, getattr(a, "yes", False))
+    deep = scan_level() == "deep"
+    posture_deep = deep and sys.platform.startswith("linux")
+    if deep and not posture_deep:
+        progress("[score] there is no deep posture on this system yet: posture is the quick one")
     kept = {k: hardening.accepted(OUT, k) for k in ACCEPTABLE}
     RESULT.clear()
     buf = io.StringIO()
@@ -4517,7 +4522,7 @@ def cmd_score(a, scan_args) -> int:
             more = score.windows(post, kept)
             shown = windows_posture.render(post)
         elif sys.platform.startswith("linux"):
-            post = posture.collect(updates=True)
+            post = posture.collect(deep=posture_deep, secrets=True, updates=True)
             more = score.linux(post, *linux_restart(), accepted=kept)
             shown = posture.render(post)
         elif sys.platform == "darwin":
@@ -4532,10 +4537,23 @@ def cmd_score(a, scan_args) -> int:
         print(f"[score] posture could not be read ({type(err).__name__}): its points are not earned", file=sys.stderr)
         more = ([score.check(area, area, points, "unknown", f"{title.lower()}: posture could not be read", "Run `posture` and look at the error")
                  for area, title, points in score.AREAS if area != "exploited"], [])
-    result = score.total(checks + more[0], caps + more[1])
+    global REPORT_AS
+    REPORT_AS = 0 if finished else 3      # what the run report says: the scan's end, never whether the score was under --min-score
+    result = score.with_review(score.total(checks + more[0], caps + more[1]), *score.signals(sys.platform, post))
+    status = 3 if not finished else 1 if a.min_score is not None and result["score"] < a.min_score else 0
+    document = json.dumps({"schema": "lattice-scan-score/1", "tool": f"lattice-scan {__version__}", "on": TODAY, "scanExitCode": rc,
+                           "level": {"inventory": "deep" if deep else "quick", "posture": "deep" if posture_deep else "quick"}, **result}, indent=1)
+    if getattr(a, "json", None):
+        try:
+            write_private(Path(a.json), document)
+        except OSError as err:
+            print(f"cannot write {a.json}: {err}", file=sys.stderr)
+            return 2
+    if status == 1:
+        print(f"[score] {result['score']} is under --min-score {a.min_score}", file=sys.stderr)
     if a.format == "json":
-        print(json.dumps({"schema": "lattice-scan-score/1", "tool": f"lattice-scan {__version__}", "on": TODAY, "scanExitCode": rc, **result}, indent=1))
-        return 0 if finished else 3
+        print(document)
+        return status
     if a.details:
         print(scanned)
         print(shown)
@@ -4545,7 +4563,7 @@ def cmd_score(a, scan_args) -> int:
     print(score.render(result))
     if not a.details:
         print(f"\nFull scan and posture text: {command()} score --details")
-    return 0 if finished else 3
+    return status
 
 
 def mac_posture_command(a) -> int:
@@ -4927,8 +4945,50 @@ def stats() -> dict:
             "medianDaysListedToFixed": statistics.median(gaps) if gaps else None}
 
 
-def _main() -> int:
-    p = argparse.ArgumentParser(prog="lattice-scan", description="Check a host against CISA-exploited CVEs through Lattice.")
+def unusable(a) -> str:
+    """An option the parser accepts but this run would not act on. Said, never ignored."""
+    given = lambda *names: [f"--{n.replace('_', '-')}" for n in names if getattr(a, n, None) is not None and getattr(a, n) is not False]      # noqa: E731
+    if a.c is None and not (a.discover and getattr(a, "all_index", False)):
+        for flag, value in (("--quick", a.quick), ("--also", a.also), ("--max-items", a.max_items)):
+            if value:
+                return f"{flag} applies to the older-software check: lattice-scan --discover --all {flag}"
+    if a.c == "score":
+        if a.accept:
+            extra = given("deep", "max_read", "min_score", "json", "details", "python", "node", "python_path", "refresh", "again") + (["--format"] if a.format != "console" else [])
+            if extra:
+                return f"{', '.join(extra)} has no effect with --accept, which runs no scan."
+        elif getattr(a, "yes", False):
+            return "--yes applies to `score --accept`."
+        if a.min_score is not None and not 0 <= a.min_score <= 100:
+            return "--min-score takes a number from 0 to 100."
+    if a.c == "inventory" and not a.share:
+        extra = given("deep", "python", "node", "python_path", "refresh")
+        if extra:
+            return f"{', '.join(extra)} applies to `inventory --share`."
+    return ""
+
+
+HELP = """Check this machine, or a project folder, against CISA-exploited CVEs through Lattice.
+
+Start here:
+  lattice-scan score                 scan and posture together, one score out of 100 and what raises it
+  lattice-scan score --deep          the same, reading as much as this system allows (minutes)
+  lattice-scan                       only the scan for recently exploited CVEs
+
+Commands (`lattice-scan <command> --help` lists the options of one):
+  check this machine    score, recent, posture
+  check something else  project (folders), enrich (CVE ids you already have)
+  work with findings    list, impact, resolve, add, stats, report
+  records and key       inventory, log, consent, get-key
+
+An option listed below may be written before or after a command that uses it; a command's own options go after it. An option that does not apply
+stops the run and says where it belongs.
+The options below are for a run without a command; most commands take some of them too."""
+
+
+def build_parser() -> tuple[argparse.ArgumentParser, dict]:
+    """The command line: the parser and its commands."""
+    p = argparse.ArgumentParser(prog="lattice-scan", usage="lattice-scan [command] [options]", description=HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=f"lattice-scan {__version__}")
     p.add_argument("--cve", action="append", help="a CVE id to check (repeatable)")
     p.add_argument("--cve-file", help="file of CVE ids, one per line, # comments allowed")
@@ -4962,7 +5022,7 @@ def _main() -> int:
     p.add_argument("--no-distro", action="store_true", help="do not send the matched packages (name, ecosystem, version, OS release) for the distribution's own verdict; the verdicts then compare upstream numbers (also LATTICE_SCAN_ITEM_VERDICT=off). By default they are sent, and the tool prints what it sends first")
     p.add_argument("--no-wait", action="store_true", help="with --report: do not wait for the confirmation mail; the request is kept an hour and `lattice-scan report finish` sends it after you confirm (the default waits up to 3 minutes)")
     p.add_argument("--report", action="store_true", help="after the scan, write the local report and, for a person at a terminal during the trial, offer the emailed report (it asks questions: the distribution check and the offer). Off by default so a script or CI job never waits for an answer")
-    sub = p.add_subparsers(dest="c")
+    sub = p.add_subparsers(dest="c", metavar="command", help=argparse.SUPPRESS)
     r = sub.add_parser("resolve"); r.add_argument("cve"); r.add_argument("--status", required=True, choices=["verified", "fixed", "not-applicable"]); r.add_argument("--proof", default=""); r.add_argument("--on")
     im = sub.add_parser("impact", help="the recorded impact detail of one finding"); im.add_argument("cve")
     d = sub.add_parser("add"); d.add_argument("--ref", required=True); d.add_argument("--note", required=True); d.add_argument("--on")
@@ -5030,6 +5090,7 @@ def _main() -> int:
     gk.add_argument("--force", action="store_true", help="ask even though a key is already stored")
     sc = sub.add_parser("score", help="run the recent scan and posture together and give one score out of 100 with the actions that raise it; the score is not sent anywhere")
     sc.add_argument("--details", action="store_true", help="also print the full scan and posture text")
+    sc.add_argument("--min-score", type=int, metavar="N", help="exit 1 when the confirmed score is under N (0 to 100), for scripts")
     sc.add_argument("--accept", action="append", choices=["listeners", "startup"], help="print the listeners or startup entries there now and, after you confirm, record them as reviewed by you; no scan is run")
     sc.add_argument("--yes", action="store_true", default=argparse.SUPPRESS, help="with --accept: record without asking (you have read the list)")
     sc.add_argument("--format", choices=["console", "json"], default="console", help="what to print (default console)")
@@ -5045,7 +5106,17 @@ def _main() -> int:
     il.add_argument("--no-feed", action="store_true", help="with --share: do not read namiq.io's recent list (the block then may miss items the list would have kept)")
     il.add_argument("--all", metavar="FILE", help="with --share: also write every package, snap and image to FILE (private, 0600; never printed)")
     lg = sub.add_parser("log"); lg.add_argument("-n", type=int, default=20, help="last N lines (default 20)")
-    a = p.parse_args()
+    options.share(p, sub.choices)
+    return p, sub.choices
+
+
+def _main() -> int:
+    p, commands = build_parser()
+    a = p.parse_args(options.arrange(sys.argv[1:], p, commands))
+    refused = unusable(a)
+    if refused:
+        print(f"lattice-scan: {refused}", file=sys.stderr)
+        return 2
     global RUN_COMMAND
     RUN_COMMAND = a.c or "scan"
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # a stopped run still cleans up (atexit); only SIGKILL cannot, and the next run sweeps what it left
@@ -5078,7 +5149,9 @@ def _main() -> int:
         # long, and a keyless run that has to look many entries up reaches Lattice's limit (about 20 reads an hour).
         a.c, a.period, a.no_critical = "recent", WINDOW_TO_PERIOD.get(a.period or "weekly", "weekly"), False
         progress("[discover] no command and no CVE id given: running lattice-scan --discover --weekly")
-        return structured(a, cmd_recent)
+        rc = structured(a, cmd_recent)
+        progress(f"For one score covering this scan and posture: {command()} score")
+        return rc
     if a.c is None and a.discover and getattr(a, "all_index", False):
         stop_on_windows()
     if a.c is None and a.discover and getattr(a, "all_index", False) and not (a.cve or a.cve_file):
@@ -5093,8 +5166,20 @@ def _main() -> int:
     if a.c == "project": return cmd_project(a)
     if a.c == "recent": return structured(a, cmd_recent)
     if a.c == "posture": return cmd_posture(a)
-    if a.c == "score": return cmd_score(a, p.parse_args(["recent"]))
-    if a.c == "enrich": return structured(a, cmd_enrich)
+    if a.c == "score":
+        scan = p.parse_args(["recent"])
+        for key in ("max_read", "deep", "again"):
+            setattr(scan, key, getattr(a, key, getattr(scan, key, None)))
+        return cmd_score(a, scan)
+    if a.c == "enrich":
+        if a.cve_file:      # one or several ids per line, # comments, as for `project`
+            try:
+                lines = Path(a.cve_file).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as err:
+                print(f"cannot read {a.cve_file}: {err}", file=sys.stderr)
+                return 2
+            a.cve = (a.cve or []) + [" ".join(line.split("#")[0] for line in lines)]
+        return structured(a, cmd_enrich)
     if a.c == "get-key": return cmd_get_key(a)
     if a.c == "report": return cmd_report(a)
     if a.c == "impact": return cmd_impact(a)
@@ -5120,6 +5205,7 @@ def _main() -> int:
 
 
 RUN_COMMAND = "scan"
+REPORT_AS: int | None = None     # set where the exit code says more than the run report may
 
 
 def main() -> int:
@@ -5128,7 +5214,8 @@ def main() -> int:
         for stream in (sys.stdout, sys.stderr):   # an old console code page must not end a scan on a character it cannot print
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(errors="replace")
-    rc = 2
+    global REPORT_AS
+    rc, REPORT_AS = 2, None
     try:
         rc = _main()
         return rc
@@ -5137,7 +5224,7 @@ def main() -> int:
         raise
     finally:
         if LOOKUPS > 0 or SAVED_USED:
-            report_run(RUN_COMMAND, rc)
+            report_run(RUN_COMMAND, rc if REPORT_AS is None else REPORT_AS)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ Start here. You do not need a CVE id in hand.
 | Ids inside text: `npm audit`, `pip-audit`, `trivy`, an advisory, a ticket | `enrich` (pipe the text in, or `--file FILE`) | For each id: exploited by CISA's list? since when? patch due? ransomware? It does not look at this host |
 | A project folder | `project FOLDER --cve ...` | Reads what the folder declares (section 2) |
 | A host question and a CVE you can name from the task | `--cve` | Never invent an id |
+| "How secure is this machine?", "score it", "scan and posture together" | `score` (`score --deep` if the person agrees) | The recent scan and posture, one score out of 100, what raises it, and signals to review. The score is not proof that a machine is safe |
 | "Is this server exposed?", "what ports are open?", "is SSH locked down?", "is anything strange running?" | `posture` (then `posture --deep` if the person agrees) | Listening ports, firewall, SSH settings, services; deep adds processes no package owns. Read only, nothing is sent (section 2b) |
 
 `recent` is the right first move for a general question. Running the tool with no arguments at all does `--discover --weekly` (the same engine as `recent`, last seven days). For an old host, `--discover --all` matches the whole signed exploited index locally and prints counts only (by verdict and year, a count under 3 as `<3`); it names no CVE, so report the counts as counts and say a windowed scan lists the recent ones. Say that its answer covers what was recently added, and that an empty result is not "safe".
