@@ -113,6 +113,7 @@ class Reviewed(unittest.TestCase):
             c = {x["key"]: x for x in s.linux({"ssh": ssh}, None)[0]}
             self.assertEqual((c["remote"]["state"], c["rootlogin"]["state"]), ("unknown", "unknown"), ssh)
 
+    @unittest.skipIf(sys.platform == "win32", "reads Linux files and permissions")
     def test_ssh_files_are_read_with_tabs_match_blocks_and_blocked_files(self):
         import os, tempfile
         from lattice_scan import posture
@@ -159,6 +160,7 @@ class Rechecked(unittest.TestCase):
         self.assertEqual((c[0]["got"], caps[0][0]), (0, 60))
         self.assertIn("recorded earlier, not rechecked", c[0]["why"])
 
+    @unittest.skipIf(sys.platform == "win32", "reads Linux files and permissions")
     def test_ssh_includes_under_match_and_a_server_without_a_file(self):
         import os, tempfile
         from lattice_scan import posture
