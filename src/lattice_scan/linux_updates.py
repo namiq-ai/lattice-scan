@@ -3,7 +3,8 @@
 """Is this Linux release supported, are security updates waiting, do they install by themselves, and is mandatory access control on? Read only, without sudo.
 
 Support dates come from the distribution's own table on the machine (distro-info-data). Pending updates come from apt's simulation over the package lists already
-on the machine: they are never refreshed here, so a count of none is believed only when the lists are recent, include a security source and nothing is held back."""
+on the machine: they are never refreshed here. A count of none is believed only on a release shown as supported, with recent lists holding its own security
+source, no pin that lowers a source, and no upgrade from the distribution left or held back."""
 from __future__ import annotations
 
 import csv
@@ -12,8 +13,9 @@ import io
 import re
 
 FRESH_DAYS = 7
+LTS_ARCH = ("amd64",)       # Debian long-term support covers only some architectures; others are not claimed
+STAMPS = ("/var/lib/apt/periodic/update-success-stamp", "/var/lib/apt/periodic/update-stamp")
 DISTRO_INFO = "/usr/share/distro-info/{}.csv"
-STAMP = "/var/lib/apt/periodic/update-success-stamp"
 LISTS = "/var/lib/apt/lists"
 
 
@@ -42,57 +44,108 @@ def release(h, today: str) -> dict:
     if today <= row["eol"]:
         return said(True, f"standard support until {row['eol']}")
     if ident == "debian" and row.get("eol-lts"):
-        return said(today <= row["eol-lts"], f"long-term support {'until' if today <= row['eol-lts'] else 'ended on'} {row['eol-lts']}")
-    if row.get("eol-esm") and today <= row["eol-esm"]:
-        return said(None, f"standard support ended on {row['eol']}; later fixes need Ubuntu Pro, and whether this machine has it was not established")
-    return said(False, f"support ended on {row.get('eol-esm') or row['eol']}")
+        if today <= row["eol-lts"]:
+            arch = h.run(["dpkg", "--print-architecture"])[1].strip()
+            return said(True if arch in LTS_ARCH else None, f"long-term support until {row['eol-lts']}" + ("" if arch in LTS_ARCH else ", which covers only some architectures: not established for this one"))
+        if row.get("eol-elts") and today <= row["eol-elts"]:
+            return said(None, f"long-term support ended on {row['eol-lts']}; whether this machine has paid extended support was not established")
+        return said(False, f"long-term support ended on {row['eol-lts']}")
+    for column, paid in (("eol-esm", "Ubuntu Pro"), ("eol-legacy", "the Ubuntu Pro Legacy add-on")):
+        if row.get(column) and today <= row[column]:
+            return said(None, f"standard support ended on {row['eol']}; later fixes need {paid}, and whether this machine has it was not established")
+    return said(False, f"support ended on {row.get('eol-legacy') or row.get('eol-esm') or row['eol']}")
+
+
+def security_lists(h) -> list:
+    """The package lists of this release's own security suite. A third-party source with "security" in its address is not one."""
+    codename = os_release(h).get("VERSION_CODENAME", "")
+    return [p for p in h.p(LISTS).glob("*Release") if codename and f"_dists_{codename}-security_" in p.name]
 
 
 def lists_age(h, now: float) -> int | None:
-    times = []
-    for p in [h.p(STAMP)] + sorted(h.p(LISTS).glob("*Release")):
+    """Days since the lists were last refreshed: apt's own stamps, else the security suite's list. A time in the future is not believed."""
+    def times(paths) -> list[float]:
+        out = []
+        for p in paths:
+            try:
+                t = p.stat().st_mtime
+            except OSError:
+                continue
+            if t <= now + 86400:
+                out.append(t)
+        return out
+    found = times([h.p(x) for x in STAMPS]) or times(security_lists(h))
+    return max(0, int((now - max(found)) // 86400)) if found else None
+
+
+def lowered_sources(h) -> bool:
+    """A default release, or a pin below the normal priority: apt may then leave a security update out of what it would install."""
+    rc, dump = h.run(["apt-config", "dump", "APT::Default-Release"])
+    if rc != 0 or re.search(r'APT::Default-Release "[^"]+"', dump):
+        return True
+    folder = h.p("/etc/apt/preferences.d")
+    files = [h.p("/etc/apt/preferences")] + (sorted(folder.glob("*")) if folder.is_dir() else [])
+    for f in files:
         try:
-            times.append(p.stat().st_mtime)
-        except OSError:
+            text = f.read_text(errors="replace")
+        except FileNotFoundError:
             continue
-    return max(0, int((now - max(times)) // 86400)) if times else None
+        except OSError:
+            return True
+        if any(int(v) < 500 for v in re.findall(r"(?mi)^Pin-Priority:\s*(-?\d+)", text)):
+            return True
+    return False
 
 
-def pending(h, now: float) -> dict:
+def pending(h, now: float, supported: bool | None = True) -> dict:
     """{'security': count or None, 'names': [...], 'listsAgeDays', 'why'} from apt's simulation (nothing is installed, no lock is taken)."""
     age = lists_age(h, now)
     rc, out = h.run(["apt-get", "-s", "-o", "Debug::NoLocking=true", "dist-upgrade"])
     base = {"security": None, "names": [], "listsAgeDays": age, "why": ""}
     if rc != 0:
         return {**base, "why": "apt could not simulate an upgrade"}
-    names = sorted({l.split()[1] for l in out.splitlines() if l.startswith("Inst ") and re.search(r"-security\b|Debian-Security", l.partition("(")[2], re.I)})
+    upgrades = [(l.split()[1], l.partition("(")[2].partition(")")[0]) for l in out.splitlines() if l.startswith("Inst ") and len(l.split()) > 1]
+    names = sorted({n for n, origin in upgrades if re.search(r"-security\b|Debian-Security", origin, re.I)})
     if names:
         return {**base, "security": len(names), "names": names}
-    if age is None or age > FRESH_DAYS:
-        return {**base, "why": "the package lists are old or their age is unknown (run `apt update`)"}
-    if not any("security" in p.name.lower() for p in h.p(LISTS).glob("*Release")):
-        return {**base, "why": "no security update source is among the package lists"}
-    if re.search(r"kept back|deferred due to phasing", out):
-        return {**base, "why": "some upgrades are held back, so security updates among them are not ruled out"}
-    return {**base, "security": 0}
+    left = re.search(r"(\d+) upgraded, \d+ newly installed, \d+ to remove and (\d+) not upgraded", out)
+    why = ("the release is not shown as supported, so no waiting update proves nothing" if supported is not True else
+           "the package lists are old or their age is unknown (run `apt update`)" if age is None or age > FRESH_DAYS else
+           "this release's security update source is not among the package lists" if not security_lists(h) else
+           "a default release or a pin may keep security updates out of what apt would install" if lowered_sources(h) else
+           "apt's summary could not be read" if not left else
+           "some upgrades are held back, so security updates among them are not ruled out" if int(left.group(2)) else
+           "upgrades from the distribution are waiting, and a newer one can carry a security fix without saying so" if any(re.search(r"\b(Ubuntu\w*|Debian[\w-]*):", o) for _, o in upgrades) else "")
+    return {**base, "why": why} if why else {**base, "security": 0}
 
 
 def automatic(h) -> bool | None:
-    """Do security updates install by themselves (unattended-upgrades, its periodic setting and its timer)?"""
-    rc, out = h.run(["apt-config", "dump", "APT::Periodic::Unattended-Upgrade", "APT::Periodic::Update-Package-Lists"])
+    """Do security updates install by themselves: the periodic settings, an allowed security source, no all-matching blacklist, and both apt timers."""
+    rc, out = h.run(["apt-config", "dump"])
     if rc != 0:
         return None
-    value = dict(re.findall(r'APT::Periodic::([\w-]+) "([^"]*)";', out))
-    if not h.p("/usr/bin/unattended-upgrade").exists() or value.get("Unattended-Upgrade", "0") in ("", "0") or value.get("Update-Package-Lists", "0") in ("", "0"):
+    values = re.findall(r'(?m)^([\w:-]+?)(?:::)? "([^"]*)";', out)
+    one = {k: v for k, v in values}
+    if not h.p("/usr/bin/unattended-upgrade").exists() or one.get("APT::Periodic::Enable") == "0" \
+            or any(one.get(f"APT::Periodic::{k}", "0") in ("", "0") for k in ("Unattended-Upgrade", "Update-Package-Lists")):
         return False
-    rc, state = h.run(["systemctl", "is-enabled", "apt-daily-upgrade.timer"])
-    if state.strip() in ("masked", "disabled"):
+    origins = [v for k, v in values if re.match(r"Unattended-Upgrade::(Allowed-Origins|Origins-Pattern)", k) and v]
+    if any(k.startswith("Unattended-Upgrade::Package-Blacklist") and v == ".*" for k, v in values):
         return False
-    return True if state.strip() in ("enabled", "static") else None
+    if not origins:
+        return None
+    if not any("security" in o.lower() for o in origins):
+        return False
+    states = [h.run(["systemctl", "is-enabled", t])[1].strip() for t in ("apt-daily.timer", "apt-daily-upgrade.timer")]
+    if any(s in ("masked", "disabled") for s in states):
+        return False
+    return True if all(s in ("enabled", "static") for s in states) else None
 
 
 def access_control(h) -> tuple[bool | None, str]:
     """AppArmor enabled in the kernel, or SELinux enforcing."""
+    if h.p("/.dockerenv").exists() or h.p("/run/.containerenv").exists():
+        return None, "inside a container: the host kernel's setting says nothing about this container"
     enforce = h.read("/sys/fs/selinux/enforce").strip()
     if enforce == "1":
         return True, "SELinux is enforcing"
@@ -108,7 +161,8 @@ def access_control(h) -> tuple[bool | None, str]:
 def collect(h, today: str, now: float) -> dict:
     apt = h.p("/var/lib/dpkg").is_dir()
     mac, said = access_control(h)
-    return {"manager": "apt" if apt else None, "release": release(h, today), "pending": pending(h, now) if apt else None,
+    rel = release(h, today)
+    return {"manager": "apt" if apt else None, "release": rel, "pending": pending(h, now, rel["supported"]) if apt else None,
             "automatic": automatic(h) if apt else None, "accessControl": mac, "accessControlNote": said}
 
 

@@ -37,7 +37,7 @@ def run(cmd: list[str], timeout: int = 30) -> tuple[int, str]:
     if not shutil.which(cmd[0]):
         return -1, ""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C.UTF-8", "LANGUAGE": "C"})   # outputs are read, so never translated
     except (OSError, subprocess.TimeoutExpired):
         return -1, ""
     return p.returncode, p.stdout
