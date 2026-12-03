@@ -100,6 +100,45 @@ def lowered_sources(h) -> bool:
     return False
 
 
+def phased(out: str) -> list[str]:
+    """The upgrades apt's simulation says Ubuntu has not offered this machine yet (a phased rollout)."""
+    names, inside = [], False
+    for line in out.splitlines():
+        if line.startswith("The following upgrades have been deferred due to phasing"):
+            inside = True
+        elif inside and line.startswith("  "):
+            names += line.split()
+        else:
+            inside = False
+    return names
+
+
+def security_newer(h, name: str) -> bool | None:
+    """Does a security suite hold a version of this package newer than the installed one? None when apt's answer could not be read."""
+    rc, out = h.run(["apt-cache", "policy", name])
+    have = re.search(r"(?m)^  Installed: (\S+)$", out)
+    if rc != 0 or not have or have.group(1) == "(none)":
+        return None
+    version, offered, rows = "", [], 0
+    for line in out.partition("Version table:")[2].splitlines():
+        v = re.match(r"^(?: \*\*\* | {5})(\S+) -?\d+(?: \(phased \d+%\))?$", line)
+        if v:
+            version, rows = v.group(1), rows + 1
+            continue
+        source = re.match(r"^ {8}-?\d+ \S+ (\S+) \S+ Packages$", line)
+        if source and version and source.group(1).split("/")[0].endswith("-security"):
+            offered.append(version)
+    if not rows:
+        return None
+    for v in offered:
+        rc = h.run(["dpkg", "--compare-versions", v, "gt", have.group(1)])[0]
+        if rc == 0:
+            return True
+        if rc != 1:
+            return None
+    return False
+
+
 def pending(h, now: float, supported: bool | None = True) -> dict:
     """{'security': count or None, 'names': [...], 'listsAgeDays', 'why'} from apt's simulation (nothing is installed, no lock is taken)."""
     age = lists_age(h, now)
@@ -109,6 +148,9 @@ def pending(h, now: float, supported: bool | None = True) -> dict:
         return {**base, "why": "apt could not simulate an upgrade"}
     upgrades = [(l.split()[1], l.partition("(")[2].partition(")")[0]) for l in out.splitlines() if l.startswith("Inst ") and len(l.split()) > 1]
     names = sorted({n for n, origin in upgrades if re.search(r"-security\b|Debian-Security", origin, re.I)})
+    waiting = phased(out) if os_release(h).get("ID") == "ubuntu" else []
+    newer = {n: security_newer(h, n) for n in waiting} if not names else {}
+    names = names or sorted(n for n, v in newer.items() if v)      # a phased version can stand in front of a security one
     if names:
         return {**base, "security": len(names), "names": names}
     left = re.search(r"(\d+) upgraded, \d+ newly installed, \d+ to remove and (\d+) not upgraded", out)
@@ -118,9 +160,10 @@ def pending(h, now: float, supported: bool | None = True) -> dict:
            f"the security list itself is more than {SECURITY_LIST_DAYS} days old" if not any(0 <= now - p.stat().st_mtime + 86400 and now - p.stat().st_mtime <= SECURITY_LIST_DAYS * 86400 for p in security_lists(h)) else
            "a default release or a pin may keep security updates out of what apt would install" if lowered_sources(h) else
            "apt's summary could not be read" if not left else
-           "some upgrades are held back, so security updates among them are not ruled out" if int(left.group(2)) else
+           "some upgrades are held back, so security updates among them are not ruled out" if int(left.group(2)) != len(waiting) else
+           "upgrades are deferred by phasing and apt's record of their sources could not be read" if None in newer.values() else
            "upgrades from the distribution are waiting, and a newer one can carry a security fix without saying so" if any(re.search(r"\b(Ubuntu\w*|Debian[\w-]*):", o) for _, o in upgrades) else "")
-    return {**base, "why": why} if why else {**base, "security": 0}
+    return {**base, "why": why} if why else {**base, "security": 0, "phased": len(waiting)}
 
 
 def distro_security(origin: str) -> bool:
@@ -195,7 +238,8 @@ def lines(u: dict) -> list[str]:
         out.append(f"  pending security updates: not established ({p['why']})")
     else:
         out.append(f"  pending security updates: {p['security']}" + (f" ({', '.join(p['names'][:6])}{' ...' if len(p['names']) > 6 else ''})" if p["names"] else "")
-                   + (f"; package lists {p['listsAgeDays']} day(s) old" if p["listsAgeDays"] is not None else ""))
+                   + (f"; package lists {p['listsAgeDays']} day(s) old" if p["listsAgeDays"] is not None else "")
+                   + (f"; {p['phased']} upgrade(s) Ubuntu is rolling out in phases are not offered to this machine yet, none with a newer version in the security source" if p.get("phased") else ""))
     if u.get("manager"):
         out.append("  automatic security updates: " + {True: "on", False: "off", None: "not established"}[u["automatic"]])
     out.append(f"  access control: {u['accessControlNote']}")

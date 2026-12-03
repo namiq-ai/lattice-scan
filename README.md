@@ -266,7 +266,7 @@ It runs the recent scan and `posture` and ends with a score out of 100 and the a
 - A check that could not be read earns nothing; what it could add is shown.
 - Where a check is not built for your system yet, you get a **partial score** over the checkable points, with no good or bad label.
 - The score is held at 40 or less with no antivirus on (Windows), 50 when behind on updates or unsupported, 60 with an affected flaw past CISA's patch date.
-- It is computed on your machine and is in nothing that is sent. The scan part sends what `recent` sends. A score is not proof that a machine cannot be attacked.
+- It is computed on your machine and is in nothing that is sent. The scan part sends what `recent` sends, and also reads again, by id, the findings already open in your records (within the same read cap, with the same fields for matched packages). Such a reading clears a finding only when it covers everything the finding was ever recorded with; otherwise it stays unconfirmed until you `resolve` it. A score is not proof that a machine cannot be attacked.
 
 ## What this host exposes and runs: `posture`
 

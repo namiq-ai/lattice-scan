@@ -109,6 +109,40 @@ class Findings(unittest.TestCase):
         self.assertEqual((got[0]["verdict"], unchecked, unread), ("outside-range", 1, 1))
 
 
+class ReadAgain(unittest.TestCase):
+    ROW = staticmethod(lambda cve, result, why="y": [cve, "yes", "-", "-", "-", "-", "x", result, why])
+
+    def record(self, *names):
+        return {"installed": [f"{n} 1.0" for n in names], "versionCheck": {"verdict": "outside-range"}}
+
+    def judged(self, before, after):
+        known = {"CVE-1": {"status": "open", "kind": "kev", "impact": after}}
+        log = [{"event": "found", "ref": "CVE-1", "impact": before}, {"event": "impact", "ref": "CVE-1", "impact": after}]
+        with mock.patch.object(cli, "state", return_value=known), mock.patch.object(cli, "events", return_value=log):
+            return cli.score_findings([], {"CVE-1": after})[0][0]["verdict"]
+
+    def test_a_reading_that_covers_less_than_the_record_does_not_clear_it(self):
+        self.assertEqual(self.judged(self.record("a", "b"), self.record("a", "b")), "outside-range")
+        self.assertEqual(self.judged(self.record("a", "a (image x)"), self.record("a")), "undetermined")
+
+    def test_open_findings_are_read_again_within_the_cap(self):
+        import argparse
+        known = {c: {"status": s_, "kind": "kev"} for c, s_ in (("CVE-1", "open"), ("CVE-2", "open"), ("CVE-3", "verified"), ("CVE-4", "open"))}
+        asked = []
+
+        def run(a):
+            asked.extend(a.cve)
+            cli.RESULT["impacts"] = {c: {"installed": []} for c in a.cve}
+            return 0
+        args = argparse.Namespace(max_read=2)
+        with mock.patch.object(cli, "state", return_value=known), mock.patch.object(cli, "cmd_run", side_effect=run), mock.patch.dict(cli.RESULT, {
+                "RESULT BY CVE": [self.ROW("CVE-4", "RECORDED")], "impacts": {"CVE-4": {"installed": ["x 1"]}}, "feedAsOf": "d"}, clear=True):
+            got = cli.score_reread(args)
+            self.assertEqual((asked, sorted(got), cli.RESULT["feedAsOf"]), (["CVE-1"], ["CVE-1", "CVE-4"], "d"))
+        with mock.patch.object(cli, "state", return_value=known), mock.patch.object(cli, "cmd_run", return_value=3), mock.patch.dict(cli.RESULT, {"RESULT BY CVE": []}, clear=True):
+            self.assertEqual(cli.score_reread(argparse.Namespace(max_read=None)), {})      # a stopped second read clears nothing
+
+
 class Reviewed(unittest.TestCase):
     def test_uncompared_unread_and_old_data_do_not_earn_full_points(self):
         c = s.exploited([], not_compared=1)[0][0]

@@ -4338,14 +4338,29 @@ def windows_posture_command(a) -> int:
     return 0
 
 
+def installed_names(impact_: dict) -> set[str]:
+    """What an impact record names, without the versions: `libbrotli1`, `libbrotli1 (image x)`."""
+    return {str(s).rsplit(" ", 1)[0] for s in impact_.get("installed") or []}
+
+
+def recorded_names() -> dict[str, set[str]]:
+    """Everything each finding has ever been recorded with. A later reading can cover less (an image not opened), and its record replaces the earlier one."""
+    out: dict[str, set[str]] = {}
+    for e in events():
+        if isinstance(e.get("impact"), dict):
+            out.setdefault(e.get("ref", ""), set()).update(installed_names(e["impact"]))
+    return out
+
+
 def score_findings(rows: list[list[str]], fresh: dict | None = None) -> tuple[list[dict], int, int]:
     """(open findings with their verdict and whether CISA's patch date has passed, entries that could not be compared, possible matches not read).
 
     Every open or verified record counts, whether or not today's list held it. This run's own reading wins over the stored one; a finding not read again that was
-    stored outside the range is undetermined, because the software may have changed since. A verified finding is affected: a person said so."""
+    stored outside the range is undetermined, because the software may have changed since. So is one read again as outside the range without everything it was
+    ever recorded with. A verified finding is affected: a person said so."""
     unchecked = sum(1 for r in rows if r[7] == "NOT CHECKED")
     unread = sum(1 for r in rows if r[7] == "unlisted" or r[7] in ("skipped", "not read") and "may match" in str(r[8]))   # "unlisted": matched here, but Lattice could not answer for it yet
-    out = []
+    out, ever = [], recorded_names()
     for cve, f in state().items():
         if f.get("kind", "kev") != "kev" or f["status"] not in ("open", "verified"):
             continue
@@ -4355,6 +4370,8 @@ def score_findings(rows: list[list[str]], fresh: dict | None = None) -> tuple[li
         if f["status"] == "verified":
             verdict = "in-range"
         elif (refine(imp) or ("",))[0] in ("LIKELY FIXED", "VERIFY") or verdict not in ("in-range", "outside-range", "lead") or (verdict == "outside-range" and not new):
+            verdict = "undetermined"
+        elif verdict == "outside-range" and not ever.get(cve, set()) <= installed_names(imp):
             verdict = "undetermined"
         due = str(imp.get("due") or f.get("due") or "")
         out.append({"cve": cve, "verdict": verdict, "overdue": bool(due) and due < TODAY, "recorded": not new})
@@ -4381,6 +4398,32 @@ def linux_restart() -> tuple[bool | None, bool]:
         return True, True
     writers = ("/usr/share/update-notifier/notify-reboot-required", "/etc/kernel/postinst.d/unattended-upgrades", "/etc/kernel/postinst.d/zz-update-notifier")
     return (False if any(Path(w).exists() for w in writers) else None), True
+
+
+def score_reread(scan_args) -> dict:
+    """Read again the open findings today's list did not read, so the score judges what is installed now. Only the CVE ids and, as in any scan, the matched
+    packages' own fields are sent. Stays within the run's read cap; what is not read again keeps its stored record."""
+    import argparse as _ap
+    first = dict(RESULT)
+    rows = first.get("RESULT BY CVE", [])
+    read = first.get("impacts") or {}
+    used = sum(1 for r in rows if r[7] not in ("WATCH", "skipped", "not read") and "not sent to Lattice" not in str(r[8]))
+    cap = scan_args.max_read if getattr(scan_args, "max_read", None) is not None else (200 if KEY else 20)
+    ids = sorted(c for c, f in state().items() if f.get("kind", "kev") == "kev" and f["status"] == "open" and c not in read)[:max(0, cap - used)]
+    if not ids:
+        return read
+    progress(f"[score] reading {len(ids)} finding(s) already open again ...")
+    a = _ap.Namespace(**vars(scan_args))
+    a.cve, a.cve_file, a.discover, a.refresh, a.again, a.keep_order, a.extra_rows, a.extra_detail = ids, None, False, False, False, True, [], []
+    try:
+        rc = cmd_run(a)
+    except LatticeError as err:
+        print(f"stopped: {err}", file=sys.stderr)
+        rc = 3
+    second = (RESULT.get("impacts") or {}) if rc in (0, 1) else {}
+    RESULT.clear()
+    RESULT.update(first)
+    return {**{c: i for c, i in second.items() if c in ids}, **read}
 
 
 ACCEPTABLE = ("listeners", "startup")
@@ -4444,8 +4487,10 @@ def cmd_score(a, scan_args) -> int:
         except LatticeError as err:
             print(f"stopped: {err}", file=sys.stderr)
             rc = 3
+        finished = rc in (0, 1)
+        if finished:
+            RESULT["impacts"] = score_reread(scan_args)
     scanned = buf.getvalue()
-    finished = rc in (0, 1)
     findings, unchecked, unread = score_findings(RESULT.get("RESULT BY CVE", []), RESULT.get("impacts"))   # what is on record counts, and caps, whether or not the scan finished
     stale, offline = (score_stale() if finished else "the scan did not finish"), offline_banner()
     checks, caps = score.exploited(findings, unchecked, unread, stale)
