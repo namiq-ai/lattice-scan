@@ -4329,6 +4329,75 @@ def windows_posture_command(a) -> int:
     return 0
 
 
+def score_findings(rows: list[list[str]]) -> tuple[list[dict], int]:
+    """(open candidates with their verdict and whether CISA's patch date has passed, entries that could not be compared) from the scan's result rows."""
+    known = state()
+    out: dict[str, dict] = {}
+    unchecked = 0
+    for r in rows:
+        cve, result = r[0], r[7]
+        if result in ("NOT CHECKED", "skipped"):
+            unchecked += 1
+        f = known.get(cve)
+        if result not in ("CANDIDATE", "RECORDED") or (f and f["status"] != "open"):
+            continue
+        imp = (f or {}).get("impact") or {}
+        verdict = (imp.get("versionCheck") or {}).get("verdict")
+        out[cve] = {"cve": cve, "verdict": verdict if verdict in ("in-range", "outside-range", "lead") else "undetermined",
+                    "overdue": str(imp.get("due") or "9999") < TODAY}
+    return list(out.values()), unchecked
+
+
+def cmd_score(a, scan_args) -> int:
+    """The recent scan and posture in one run, ending in one score and the actions that raise it. The score is computed here and is in nothing that is sent."""
+    import contextlib
+    import io
+    from . import posture, score
+    RESULT.clear()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            rc = cmd_recent(scan_args)
+        except LatticeError as err:
+            print(f"stopped: {err}", file=sys.stderr)
+            rc = 3
+    scanned = buf.getvalue()
+    findings, unchecked = (None, 0) if rc not in (0, 1) else score_findings(RESULT.get("RESULT BY CVE", []) + RESULT.get(EARLIER_TITLE, []))
+    checks, caps = score.exploited(findings, unchecked)
+    post, shown = None, ""
+    try:
+        if sys.platform == "win32":
+            from . import windows_posture
+            post = windows_posture.collect(progress=progress, today=TODAY)
+            more = score.windows(post)
+            shown = windows_posture.render(post)
+        elif sys.platform.startswith("linux"):
+            post = posture.collect()
+            flag = Path("/var/run/reboot-required")
+            restart = flag.exists() if Path("/var/lib/dpkg").is_dir() else None
+            more = score.linux(post, restart)
+            shown = posture.render(post)
+        else:
+            more = score.other_system("macOS" if sys.platform == "darwin" else sys.platform)
+    except Exception as err:  # noqa: BLE001 - the scan's part of the score must still be shown
+        dbg(f"posture not read: {type(err).__name__}: {err}")
+        print(f"[score] posture could not be read ({type(err).__name__}): its points are not earned", file=sys.stderr)
+        more = ([score.check(area, area, points, "unknown", f"{title.lower()}: posture could not be read", "Run `posture` and look at the error")
+                 for area, title, points in score.AREAS if area != "exploited"], [])
+    result = score.total(checks + more[0], caps + more[1])
+    if a.format == "json":
+        print(json.dumps({"schema": "lattice-scan-score/1", "tool": f"lattice-scan {__version__}", "on": TODAY, "scanExitCode": rc, **result}, indent=1))
+        return 0 if findings is not None else 3
+    if a.details:
+        print(scanned)
+        print(shown)
+        print()
+    print(score.render(result))
+    if not a.details:
+        print(f"\nFull scan and posture text: {command()} score --details")
+    return 0 if findings is not None else 3
+
+
 def cmd_posture(a) -> int:
     """What this host exposes and runs: listening ports, firewall, SSH settings, services and (--deep) processes no package owns. Read only; nothing is sent anywhere."""
     from lattice_scan import posture
@@ -4786,6 +4855,11 @@ def _main() -> int:
         gk.add_argument(f"--{flag}", help=f"the person's {flag}" if flag != "purpose" else "what the key will be used for, one or two sentences (at least 20 characters)")
     gk.add_argument("--accept-terms", action="store_true", help="the person has read the beta terms and agreed, and reads that mailbox (without this nothing is sent)")
     gk.add_argument("--force", action="store_true", help="ask even though a key is already stored")
+    sc = sub.add_parser("score", help="run the recent scan and posture together and give one score out of 100 with the actions that raise it; the score is not sent anywhere")
+    sc.add_argument("--details", action="store_true", help="also print the full scan and posture text")
+    sc.add_argument("--format", choices=["console", "json"], default="console", help="what to print (default console)")
+    sc.add_argument("--no-distro", action="store_true", default=argparse.SUPPRESS, help="send nothing for the distribution's own verdict")
+    sc.add_argument("--quiet", "-q", action="store_true", default=argparse.SUPPRESS, help="print no progress (also LATTICE_SCAN_PROGRESS=0)")
     sub.add_parser("list"); sub.add_parser("stats")
     co = sub.add_parser("consent", help="show the 'always' answers kept for lookups to lattice.namiq.io, or forget them")
     co.add_argument("action", nargs="?", choices=["show", "forget"], default="show")
@@ -4844,6 +4918,7 @@ def _main() -> int:
     if a.c == "project": return cmd_project(a)
     if a.c == "recent": return structured(a, cmd_recent)
     if a.c == "posture": return cmd_posture(a)
+    if a.c == "score": return cmd_score(a, p.parse_args(["recent"]))
     if a.c == "enrich": return structured(a, cmd_enrich)
     if a.c == "get-key": return cmd_get_key(a)
     if a.c == "report": return cmd_report(a)

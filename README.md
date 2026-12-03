@@ -253,6 +253,20 @@ After a quick scan the tool prints one line on stderr saying how many local imag
 
 **The inventory file.** `inventory.json` (and the file named by `LATTICE_SCAN_INVENTORY`, which replaces the collection for tests and other tools) is a JSON object with `kernel`, `os`, `node`, `restartRequired`, `packages` (name to version), `snaps` (name to version) and `images` (running image names). The new, optional keys are `host` (the hardware: `manufacturer`, `model`, `version`, `board`, `biosVersion`, ...), `imageDetails` (image reference to `{os, osVersion, osName, packageManager, packages, versions, languages, builtOn, running, ...}`) and `imageScan` (`level`, `local`, `opened`, `skipped`, `deepSeconds`). An inventory without them still works.
 
+## One score: `score`
+
+```bash
+lattice-scan score              # Windows: py -m lattice_scan score
+lattice-scan score --details    # with the full scan and posture text
+```
+
+It runs the recent scan and `posture` and ends with a score out of 100 and the actions that raise it. Areas: updates and support 30, known exploited flaws 25, platform protection 15, exposure 15, hardening 15.
+
+- A check that could not be read earns nothing; what it could add is shown.
+- Where a check is not built for your system yet, you get a **partial score** over the checkable points, with no good or bad label.
+- The score is held at 40 or less with no antivirus on (Windows), 50 when behind on updates or unsupported, 60 with an affected flaw past CISA's patch date.
+- It is computed on your machine and is in nothing that is sent. The scan part sends what `recent` sends. A score is not proof that a machine cannot be attacked.
+
 ## What this host exposes and runs: `posture`
 
 `lattice-scan posture` looks at the machine itself, beyond what is installed. It only reads, changes and installs nothing, and sends nothing anywhere. It reports **signals for a person to read, not verdicts**: each says why it can be harmless, and the tool still does not detect incidents or decide that a host is compromised.

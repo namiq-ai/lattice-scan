@@ -60,7 +60,7 @@ def status(osr: dict, today: str) -> dict:
     """{'behind': True | False | None, 'attention': bool, 'lines': [...]} for the Windows inventory's osInfo."""
     parts = str(osr.get("version", "")).split(".")
     if len(parts) != 4 or not (parts[2].isdigit() and parts[3].isdigit()):
-        return {"behind": None, "attention": False, "lines": ["The Windows build could not be read, so nothing is said about updates."]}
+        return {"behind": None, "attention": False, "support": None, "lines": ["The Windows build could not be read, so nothing is said about updates."]}
     server, build, ubr = bool(osr.get("server")), int(parts[2]), int(parts[3])
     lines: list[str] = []
     behind = None
@@ -85,7 +85,11 @@ def status(osr: dict, today: str) -> dict:
         age = 0
     if age > STALE_AFTER:
         lines.append(f"The update table in this version is {age} days old: upgrade lattice-scan to judge newer updates.")
-    return {"behind": behind, "attention": bool(behind) or bad, "lines": lines}
+    if build == 19045 and not server:   # standard support is over: a build that is not behind has had extended updates; one that is behind may or may not be enrolled
+        support = "ok" if behind is False else None
+    else:
+        support = None if not said else "ended" if bad else "ok"
+    return {"behind": behind, "attention": bool(behind) or bad, "lines": lines, "support": support}
 
 
 def last_installed(reg, hive: str) -> str:

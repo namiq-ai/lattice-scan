@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: `score` runs the recent scan and posture together and gives one score out of 100 with the actions that raise it. Unread checks earn nothing; where checks are not built for a system the score is partial and unlabelled. Computed locally, in nothing that is sent.
+
 - Windows: the scan and `posture` say when the build is older than a published security update, or the release is no longer supported (judged on the PC from a table shipped with the tool; a build that is not older is never called up to date). `posture` also shows the day of the last cumulative update and the antivirus products Windows Security reports, read with one fixed PowerShell query.
 - Fixed: a CISA "Multiple Products" entry names nothing that can be compared: it is NOT CHECKED, no longer ruled out for lack of the word "multiple". Critical entries that could not be compared are counted as not checked on every system.
 - Fixed: the version check names every program's result, so one past the fix is not hidden behind one that could not be judged; Google's own Chrome package on Linux, on the host or in an image, is compared with NVD's Chrome range for a CVE it already matches.

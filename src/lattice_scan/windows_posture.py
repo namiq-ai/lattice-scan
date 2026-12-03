@@ -184,8 +184,8 @@ def collect(reg=None, runner=run, progress=lambda s: None, today: str = "") -> d
     if not installed:
         unread.append("the day the last cumulative update was installed")
     unread.append("whether this PC is enrolled in Extended Security Updates")
-    smb, read = setting(reg, SMB, SMB, "SMB1")
-    if not read:
+    smb, smb_read = setting(reg, SMB, SMB, "SMB1")
+    if not smb_read:
         unread.append("whether the old SMB 1 protocol is on (its setting was not found on this PC; check Windows Features)")
     elif smb == 1:
         add("attention", "smb", "The old SMB 1 file-sharing protocol is switched on for this PC.", "Turn off 'SMB 1.0/CIFS File Sharing Support' in Windows Features.")
@@ -200,7 +200,7 @@ def collect(reg=None, runner=run, progress=lambda s: None, today: str = "") -> d
     progress(f"[posture] {len(ports)} listening sockets read")
     return posture.scrub({"platform": "windows", "scope": "user", "level": "quick", "ports": ports, "portsRead": ports_read,
                           "firewall": {"readable": True, "managers": managers}, "remoteDesktop": rdp, "defenderRealtime": realtime, "restartPending": restart,
-                          "antivirus": products, "updates": updates["lines"], "lastUpdateInstalled": installed,
+                          "antivirus": products, "updates": updates["lines"], "updateStatus": {"behind": updates["behind"], "support": updates["support"]}, "smb1": smb if smb_read else None, "lastUpdateInstalled": installed,
                           "ssh": {"installed": False, "settings": {}}, "services": {"available": False, "units": []}, "observations": obs, "unreadable": unread})
 
 
