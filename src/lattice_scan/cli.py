@@ -1482,8 +1482,8 @@ def image_details(running: list[str]) -> dict[str, dict]:
     return out
 
 
-MACOS_STOP = ("This computer runs macOS. This part of the host scan (--discover --all, posture, inventory --share) cannot see a Mac yet, so it would report nothing, and that would not mean safe.\n"
-              "These work on a Mac: lattice-scan --cve CVE-..., recent, enrich, and project <folder>. They check macOS itself, its apps and Homebrew.")
+MACOS_STOP = ("This computer runs macOS. This part of the host scan (--discover --all, posture --attack, inventory --share) cannot see a Mac yet, so it would report nothing, and that would not mean safe.\n"
+              "These work on a Mac: lattice-scan --cve CVE-..., recent, posture, score, enrich, and project <folder>. They check macOS itself, its apps and Homebrew.")
 
 
 STILL_WORKS = "These work here: lattice-scan project <folder> (checks what a project declares) and enrich (is an id in CISA's list)."
@@ -2252,7 +2252,7 @@ def posture_data() -> dict | None:
         fixed = env("POSTURE")
         if fixed:
             data = json.loads(Path(fixed).read_text(encoding="utf-8"))
-        elif sys.platform != "win32":   # on Windows listeners are not joined to programs by name, so a label would wrongly read "no listener"
+        elif sys.platform not in ("win32", "darwin"):   # on Windows and macOS listeners are not joined to programs by name, so a label would wrongly read "no listener"
             from . import posture
             progress("[posture] reading listeners and services for the exposure labels (read only, nothing is sent)")
             data = posture.collect()
@@ -2264,8 +2264,9 @@ def posture_data() -> dict | None:
 
 def with_exposure(imp: dict, installed: list[str], inv: dict) -> dict:
     from . import exposure
-    if sys.platform == "win32":
-        imp["exposure"] = {"class": "unknown", "text": "not labelled on Windows yet: run posture to see the listening ports", "listeners": []}
+    if sys.platform in ("win32", "darwin"):
+        system = "Windows" if sys.platform == "win32" else "macOS"
+        imp["exposure"] = {"class": "unknown", "text": f"not labelled on {system} yet: run posture to see the listening ports", "listeners": []}
         return imp
     imp["exposure"] = exposure.label(installed, inv["packages"], posture_data() if any(not s.startswith("container image ") for s in installed) else None)
     return imp
@@ -2921,8 +2922,8 @@ def cmd_run(a) -> int:
     detail_files(inv)
     from . import exposure as _e2
     cov = _e2.coverage(posture_data())
-    if inv.get("family") == "windows":
-        print(f"COVERAGE: exposure labels are not built for Windows yet; run {command()} posture to see the listening ports.")
+    if inv.get("family") in ("windows", "macos"):
+        print(f"COVERAGE: exposure labels are not built for {'Windows' if inv['family'] == 'windows' else 'macOS'} yet; run {command()} posture to see the listening ports.")
     elif not cov["read"]:
         print("COVERAGE: the running layer (listeners, services) could not be read, so no exposure label was given.")
     elif cov["deep"]:
@@ -4405,8 +4406,13 @@ def cmd_score(a, scan_args) -> int:
             post = posture.collect(updates=True)
             more = score.linux(post, *linux_restart())
             shown = posture.render(post)
+        elif sys.platform == "darwin":
+            from . import mac_posture
+            post = mac_posture.collect(today=TODAY, progress=progress)
+            more = score.macos(post)
+            shown = mac_posture.render(post)
         else:
-            more = score.other_system("macOS" if sys.platform == "darwin" else sys.platform)
+            more = score.other_system(sys.platform)
     except Exception as err:  # noqa: BLE001 - the scan's part of the score must still be shown
         dbg(f"posture not read: {type(err).__name__}: {err}")
         print(f"[score] posture could not be read ({type(err).__name__}): its points are not earned", file=sys.stderr)
@@ -4428,10 +4434,33 @@ def cmd_score(a, scan_args) -> int:
     return 0 if finished else 3
 
 
+def mac_posture_command(a) -> int:
+    from lattice_scan import mac_posture, posture
+    if getattr(a, "attack", False):
+        stop_on_macos()
+    if getattr(a, "posture_deep", False) or getattr(a, "deep", False):
+        progress("[posture] there is no deep scan on macOS yet: running the quick one")
+    d = mac_posture.collect(today=TODAY, progress=progress)
+    progress(f"[posture] done: {len(d['observations'])} signals for a person to read")
+    text = posture.dump(d)
+    if a.json:
+        try:
+            write_private(Path(a.json), text)
+        except OSError as err:
+            print(f"cannot write {a.json}: {err}", file=sys.stderr)
+            return 2
+    print(text if a.format == "json" else mac_posture.render(d))
+    if getattr(a, "since", None) == "last" and a.format != "json" and d["portsRead"]:
+        private_dir()
+        snapshot_report(d, "posture")
+    return 0
+
+
 def cmd_posture(a) -> int:
     """What this host exposes and runs: listening ports, firewall, SSH settings, services and (--deep) processes no package owns. Read only; nothing is sent anywhere."""
     from lattice_scan import posture
-    stop_on_macos()
+    if sys.platform == "darwin":
+        return mac_posture_command(a)
     if sys.platform == "win32":
         return windows_posture_command(a)
     if not sys.platform.startswith("linux"):

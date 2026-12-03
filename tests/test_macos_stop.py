@@ -32,7 +32,7 @@ class MacosStop(EntryBase):
 
     def test_every_host_command_stops_and_never_prints_a_result(self):
         self.darwin()
-        for argv in (("--discover", "--all", "--yes"), ("posture",), ("inventory", "--share")):
+        for argv in (("--discover", "--all", "--yes"), ("posture", "--attack"), ("inventory", "--share")):
             with self.subTest(argv=argv):
                 out, err = io.StringIO(), io.StringIO()
                 sys.argv = ["lattice-scan", *argv]

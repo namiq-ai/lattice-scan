@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: `posture` and `score` work on macOS: release and updates, Gatekeeper, System Integrity Protection, firewall, listening TCP ports, remote access, FileVault, automatic login and administrator use, read without sudo. Unreadable items are listed, never shown as on.
+
 - New: on Linux, `posture` and `score` report release support, waiting security updates, automatic security updates and AppArmor or SELinux, read without sudo. A count of no waiting updates is believed only from recent package lists that include a security source with nothing held back.
 
 - New: `score` runs the recent scan and posture together and gives one score out of 100 with the actions that raise it. Unread checks earn nothing; where checks are not built for a system the score is partial and unlabelled. Computed locally, in nothing that is sent.
