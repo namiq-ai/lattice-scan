@@ -125,6 +125,13 @@ class ReadAgain(unittest.TestCase):
         self.assertEqual(self.judged(self.record("a", "b"), self.record("a", "b")), "outside-range")
         self.assertEqual(self.judged(self.record("a", "a (image x)"), self.record("a")), "undetermined")
 
+    def test_every_way_an_entry_is_written_is_keyed_without_its_version(self):
+        names = lambda *e: cli.installed_names({"installed": list(e)})   # noqa: E731
+        self.assertEqual(names("foo 1.0 (image a:1)"), names("foo (image a:1) 2.0"))
+        self.assertNotEqual(names("foo 1.0 (image a:1)"), names("foo 1.0 (image b:1)"))
+        self.assertEqual(len(names("snap firefox", "snap chromium 2", "container image redis", "container image nginx", "hardware A B", "hardware A C")), 6)
+        self.assertEqual(names("kernel 6.1", "bar 1:2.0", "bar"), {"kernel", "bar"})
+
     def test_open_findings_are_read_again_within_the_cap(self):
         import argparse
         known = {c: {"status": s_, "kind": "kev"} for c, s_ in (("CVE-1", "open"), ("CVE-2", "open"), ("CVE-3", "verified"), ("CVE-4", "open"))}
@@ -139,6 +146,11 @@ class ReadAgain(unittest.TestCase):
                 "RESULT BY CVE": [self.ROW("CVE-4", "RECORDED")], "impacts": {"CVE-4": {"installed": ["x 1"]}}, "feedAsOf": "d"}, clear=True):
             got = cli.score_reread(args)
             self.assertEqual((asked, sorted(got), cli.RESULT["feedAsOf"]), (["CVE-1"], ["CVE-1", "CVE-4"], "d"))
+        asked.clear()
+        with mock.patch.object(cli, "state", return_value=known), mock.patch.object(cli, "cmd_run", side_effect=run), mock.patch.dict(cli.RESULT, {
+                "RESULT BY CVE": [self.ROW("CVE-1", "unmatch", "no match (not sent to Lattice)")]}, clear=True):
+            cli.score_reread(argparse.Namespace(max_read=None))
+        self.assertEqual(asked, ["CVE-2", "CVE-4"])
         with mock.patch.object(cli, "state", return_value=known), mock.patch.object(cli, "cmd_run", return_value=3), mock.patch.dict(cli.RESULT, {"RESULT BY CVE": []}, clear=True):
             self.assertEqual(cli.score_reread(argparse.Namespace(max_read=None)), {})      # a stopped second read clears nothing
 

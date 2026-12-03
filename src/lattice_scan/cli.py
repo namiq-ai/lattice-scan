@@ -4339,8 +4339,21 @@ def windows_posture_command(a) -> int:
 
 
 def installed_names(impact_: dict) -> set[str]:
-    """What an impact record names, without the versions: `libbrotli1`, `libbrotli1 (image x)`."""
-    return {str(s).rsplit(" ", 1)[0] for s in impact_.get("installed") or []}
+    """What an impact record names, without the versions: `libbrotli1`, `libbrotli1 (image x)`, `snap x`, `kernel`. An image package is written two ways;
+    an entry with no version of its own (a container image, the hardware) is kept whole."""
+    from .scan_report_flow import entry_parts
+    out = set()
+    for entry in (str(s) for s in impact_.get("installed") or []):
+        if entry.startswith(("container image ", "hardware ")):
+            out.add(entry)
+        elif entry.startswith("kernel "):
+            out.add("kernel")
+        elif entry.startswith("snap "):
+            out.add(" ".join(entry.split()[:2]))
+        else:
+            name, _, image = entry_parts(entry)
+            out.add(f"{name} (image {image})" if image else name)
+    return out
 
 
 def recorded_names() -> dict[str, set[str]]:
@@ -4409,7 +4422,8 @@ def score_reread(scan_args) -> dict:
     read = first.get("impacts") or {}
     used = sum(1 for r in rows if r[7] not in ("WATCH", "skipped", "not read") and "not sent to Lattice" not in str(r[8]))
     cap = scan_args.max_read if getattr(scan_args, "max_read", None) is not None else (200 if KEY else 20)
-    ids = sorted(c for c, f in state().items() if f.get("kind", "kev") == "kev" and f["status"] == "open" and c not in read)[:max(0, cap - used)]
+    unsent = {r[0] for r in rows if "not sent to Lattice" in str(r[8])}      # a row that says so stays true
+    ids = sorted(c for c, f in state().items() if f.get("kind", "kev") == "kev" and f["status"] == "open" and c not in read and c not in unsent)[:max(0, cap - used)]
     if not ids:
         return read
     progress(f"[score] reading {len(ids)} finding(s) already open again ...")
