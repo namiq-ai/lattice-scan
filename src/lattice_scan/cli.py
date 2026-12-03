@@ -3462,6 +3462,8 @@ def refine(imp: dict | None) -> tuple[str, str] | None:
     if vc.get("verdict") == "in-range":
         if inst.startswith("kernel "):
             return "VERIFY", "upstream number only: this kernel is a distro or vendor build, check its changelog or the vendor's advisory before treating it as exposed"
+        if vc.get("basis") == "vendor-build":
+            return None      # a vendor's own build is inside the range: no distribution package's changelog speaks for it
         if vc.get("basis") in ("distribution", "registry"):
             return None      # the distribution's own verdict names a package before its fix: one changelog line on another package cannot turn that into "likely fixed"
         if imp.get("changelogNamesCve") and DISTRO_REV.search(inst):
@@ -4013,6 +4015,8 @@ def vendor_build_checks(inv: dict, found: list, rows: list, recorded: set | None
                 after.pop("reason", None)
                 if verdict == "undetermined":
                     after["reason"] = "vendor-build"
+            if kind == "in-range":
+                after["basis"] = "vendor-build"   # says what decided it, so refine() cannot read another package's changelog as "likely fixed"
             imp["versionCheck"] = after
             append("findings.jsonl", {"event": "impact", "ref": e["cve"], "on": TODAY, "impact": imp})
             for row in rows:

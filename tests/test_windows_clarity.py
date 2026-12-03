@@ -209,7 +209,18 @@ class VendorBuild(unittest.TestCase):
             cli.vendor_build_checks(inv, [(e, "", imp)], rows, {"CVE-2026-0001"})
         self.assertEqual((imp["versionCheck"]["verdict"], rows[0][7]), ("in-range", "RECORDED"))
         self.assertNotIn("reason", imp["versionCheck"])
-        self.assertNotIn("basis", imp["versionCheck"])
+        self.assertEqual(imp["versionCheck"]["basis"], "vendor-build")
+
+    def test_another_packages_changelog_never_calls_an_old_chrome_likely_fixed(self):
+        for chrome in ("google-chrome-stable 150.0.1.1-1", "google-chrome-stable (image web:1) 120.0.1.1-1"):
+            for old, extra in (("outside-range", {"basis": "distribution"}), ("in-range", {})):
+                inv = inventory({"google-chrome-stable": "150.0.1.1-1"}, "debian")
+                e = {"cve": "CVE-2026-0001", "ranges": [{"product": "google/chrome", "end_excluding": "157.0.8103.50"}]}
+                imp = {"installed": ["chromium 157.0.8103.50-1~deb13u1", chrome], "changelogNamesCve": ["chromium"], "versionCheck": {"verdict": old, "why": "x", **extra}}
+                with mock.patch.object(cli, "append"):
+                    cli.vendor_build_checks(inv, [(e, "", imp)], [])
+                self.assertEqual(imp["versionCheck"]["verdict"], "in-range")
+                self.assertIsNone(cli.refine(imp), (chrome, old))
 
     def test_a_chrome_past_the_fix_does_not_clear_other_packages(self):
         vc, _ = self.run_check("158.0.8127.36-1", "in-range", [self.CHROME, "chromium 150.0"])
