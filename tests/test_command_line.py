@@ -95,7 +95,7 @@ class EveryPair(unittest.TestCase):
 
     def test_help_starts_with_what_to_type(self):
         text = cli.build_parser()[0].format_help()
-        self.assertLess(text.index("lattice-scan score"), text.index("options:"))
+        self.assertLess(text.index("lattice-scan score"), text.index("--cve-file CVE_FILE", text.index("Start here:")))      # Python 3.9 heads the options differently
 
 
 class Score(unittest.TestCase):
