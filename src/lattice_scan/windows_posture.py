@@ -2,8 +2,8 @@
 # Copyright 2026 NamiQ LLC
 """What a Windows PC exposes: update state, antivirus, remote desktop, firewall profiles, listening ports, Defender real-time protection, SMB 1 and a pending restart. Read only.
 
-Settings come from the registry. Listening sockets come from netstat, program names from tasklist, and the antivirus products from one fixed Windows Security query
-through PowerShell; all three are run by their full path in System32: a bare name would let a file in the current folder run in their place. What cannot be read is listed under NOT READ and is never turned into an all-clear."""
+Settings come from the registry. Listening sockets come from netstat, program names from tasklist, group membership from whoami, and the antivirus products and
+connected network type from two fixed queries through PowerShell; all are run by their full path in System32: a bare name would let a file in the current folder run in their place. What cannot be read is listed under NOT READ and is never turned into an all-clear."""
 from __future__ import annotations
 
 import csv
@@ -14,7 +14,7 @@ import os
 import re
 import subprocess
 
-from . import posture, windows, windows_updates
+from . import hardening, posture, windows, windows_updates
 from .windows import HKLM
 
 FIREWALL = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
@@ -75,6 +75,10 @@ def parse_tasklist(text: str) -> dict[int, str]:
 
 
 AV_QUERY = "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | ForEach-Object { '{0}|{1}' -f $_.displayName, $_.productState }"
+UAC = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+FIREWALL_RULES = FIREWALL + r"\FirewallRules"
+PROFILE_QUERY = "Get-NetConnectionProfile | ForEach-Object { [string]$_.NetworkCategory }"
+ADMINS = "S-1-5-32-544"
 AV_STATE = {0: "off", 1: "on", 2: "snoozed", 3: "expired"}
 
 
@@ -94,6 +98,52 @@ def antivirus(runner) -> list[dict] | None:
     shell = system32(r"WindowsPowerShell\v1.0\powershell.exe")
     rc, text = runner([shell, "-NoProfile", "-NonInteractive", "-Command", AV_QUERY]) if shell else (-1, "")
     return (parse_antivirus(text) or None) if rc == 0 else None
+
+
+def administrator(runner) -> bool | None:
+    """Is this account a member of Administrators (elevated or not)? None when whoami cannot be read."""
+    exe = system32("whoami.exe")
+    rc, text = runner([exe, "/groups", "/fo", "csv", "/nh"]) if exe else (-1, "")
+    return ADMINS in text if rc == 0 and "S-1-" in text else None
+
+
+def active_networks(runner) -> list[str] | None:
+    """The kind of each connected network (Public, Private, DomainAuthenticated), or None."""
+    shell = system32(r"WindowsPowerShell\v1.0\powershell.exe")
+    rc, text = runner([shell, "-NoProfile", "-NonInteractive", "-Command", PROFILE_QUERY]) if shell else (-1, "")
+    found = [l.strip() for l in text.splitlines() if l.strip() in ("Public", "Private", "DomainAuthenticated")]
+    return found if rc == 0 and found else None
+
+
+def allow_rules(reg) -> list[dict] | None:
+    """Enabled inbound allow rules of the local firewall store: {'name','port','app'}. None when the rules cannot be read; rules set by group policy are not here."""
+    values = reg.values(HKLM, FIREWALL_RULES)
+    if not values:
+        return None
+    out = []
+    for _, v in values:
+        pairs = [x.split("=", 1) for x in str(v).split("|") if "=" in x]
+        f = dict(pairs)
+        if f.get("Action") == "Allow" and f.get("Active") == "TRUE" and f.get("Dir") == "In":
+            out.append({"name": windows.text(f.get("Name", "")), "ports": [v2 for k, v2 in pairs if k.startswith("LPort")], "protocol": f.get("Protocol", ""),
+                        "app": ntpath.basename(f.get("App", "")).lower()})
+    return out
+
+
+def rules_for(rules: list[dict] | None, port: int, program: str) -> str:
+    """One sentence on the allow rules that name this port or program."""
+    if rules is None:
+        return " Inbound firewall rules were not read."
+    def names(r: dict) -> bool:
+        for spec in r["ports"]:
+            for part in spec.split(","):
+                lo, _, hi = part.strip().partition("-")
+                if lo.isdigit() and int(lo) <= port <= int(hi if hi.isdigit() else lo):
+                    return True
+        return False
+    hit = [r for r in rules if r["protocol"] in ("", "6") and (names(r) or program and r["app"] == program.lower())]   # these sentences are about TCP ports
+    named = ", ".join(sorted({r["name"] for r in hit if r["name"] and not r["name"].startswith("@")})[:3])
+    return f" {len(hit)} inbound allow rule(s) name it" + (f" ({named})." if named else ".") if hit else " No local inbound allow rule names it (group policy rules are not read)."
 
 
 def setting(reg, policy_path: str, path: str, name: str) -> tuple[int | None, bool]:
@@ -189,18 +239,40 @@ def collect(reg=None, runner=run, progress=lambda s: None, today: str = "") -> d
         unread.append("whether the old SMB 1 protocol is on (its setting was not found on this PC; check Windows Features)")
     elif smb == 1:
         add("attention", "smb", "The old SMB 1 file-sharing protocol is switched on for this PC.", "Turn off 'SMB 1.0/CIFS File Sharing Support' in Windows Features.")
+    rules = allow_rules(reg)
+    networks = active_networks(runner)
+    if networks is None:
+        unread.append("which kind of network this PC is connected to")
+    if rules is None:
+        unread.append("inbound firewall rules")
+    strangers = hardening.windows_listeners(ports, ports_read)
+    if strangers:
+        add("note", "programs", "Programs that are not part of Windows listen for other computers (judged by name): " + ", ".join(strangers[:8]) + (" ..." if len(strangers) > 8 else "") + ".",
+            "Check you know each one and need it; a VPN program makes this PC reachable from its other networks. Then record it with `score --accept listeners`.")
+    uac = reg.value(HKLM, UAC, "EnableLUA")
+    uac = bool(uac) if isinstance(uac, int) else None
+    if uac is False:
+        add("attention", "uac", "User Account Control is off.", "Turn it on in Control Panel > User Accounts > Change User Account Control settings.")
+    admin = administrator(runner)
+    startup = hardening.windows_startup(reg)
+    if startup is None:
+        unread.append("startup entries")
+    if uac is None:
+        unread.append("whether User Account Control is on")
+    if admin is None:
+        unread.append("whether this account is an administrator")
     wide = {p["port"] for p in ports if p["proto"] == "tcp" and p["bind"] == "all interfaces"}
     for port in sorted(wide & set(posture.SENSITIVE_PORTS)):
         add("attention" if off else "note", "ports", f"tcp/{port} ({posture.SENSITIVE_PORTS[port]}, judged by the port number) listens on all interfaces"
-            + ("." if fw_open else "; the firewall is on and may limit who connects."), "If no other computer needs it, turn the feature off or block the port in the firewall.")
+            + ("." if fw_open else "; the firewall is on and may limit who connects.") + rules_for(rules, port, ""), "If no other computer needs it, turn the feature off or block the port in the firewall.")
     restart = windows.reboot_pending(reg)
     if restart:
         add("attention", "updates", "A restart is pending: installed updates may not protect this PC until then.", "Restart the PC.")
-    unread.append("processes and startup entries (there is no deep scan on Windows yet)")
+    unread.append("running processes beyond the listeners, and scheduled tasks (there is no deep scan on Windows yet)")
     progress(f"[posture] {len(ports)} listening sockets read")
     return posture.scrub({"platform": "windows", "scope": "user", "level": "quick", "ports": ports, "portsRead": ports_read,
                           "firewall": {"readable": True, "managers": managers}, "remoteDesktop": rdp, "defenderRealtime": realtime, "restartPending": restart, "restartRead": windows.reboot_read(reg),
-                          "antivirus": products, "updates": updates["lines"], "updateStatus": {"behind": updates["behind"], "support": updates["support"]}, "smb1": smb if smb_read else None, "lastUpdateInstalled": installed,
+                          "antivirus": products, "uac": uac, "administrator": admin, "startup": startup, "strangers": strangers, "networks": networks, "updates": updates["lines"], "updateStatus": {"behind": updates["behind"], "support": updates["support"]}, "smb1": smb if smb_read else None, "lastUpdateInstalled": installed,
                           "ssh": {"installed": False, "settings": {}}, "services": {"available": False, "units": []}, "observations": obs, "unreadable": unread})
 
 
@@ -225,6 +297,13 @@ def render(d: dict) -> str:
     products = d.get("antivirus")
     L += [f"  {p['name']}: {p['state']}" + (", definitions out of date" if p["outOfDate"] else "") for p in products] if products else ["  not read"]
     L += ["", "WINDOWS UPDATES", f"  last cumulative update installed: {d.get('lastUpdateInstalled') or 'not read'}"] + [f"  {x}" for x in d.get("updates") or []]
+    word2 = lambda v, a, b: a if v else b if v is False else "not read"   # noqa: E731
+    L += ["", f"NETWORKS CONNECTED  {', '.join(d.get('networks') or []) or 'not read'}", f"USER ACCOUNT CONTROL  {word2(d.get('uac'), 'on', 'off')}",
+          f"THIS ACCOUNT IS AN ADMINISTRATOR  {word2(d.get('administrator'), 'yes', 'no')}"]
+    entries = d.get("startup")
+    L += ["", "STARTUP ENTRIES  (Run keys and Startup folders; scheduled tasks are not read)  " + ("not read" if entries is None else str(len(entries)))] + [f"  {e}" for e in entries or []]
+    outside = d.get("strangers")
+    L += ["", "PROGRAMS OUTSIDE WINDOWS LISTENING FOR OTHERS  " + ("not read" if outside is None else str(len(outside)))] + [f"  {e}" for e in outside or []]
     L += ["", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
     if not d["observations"]:
         L.append("  nothing stood out in what could be read")

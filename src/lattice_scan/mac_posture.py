@@ -15,7 +15,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import macos, posture
+from . import hardening, macos, posture
 
 TABLE_DATE = "2026-12-02"
 STALE_AFTER = 45
@@ -154,6 +154,7 @@ def collect(runner=run, root: str = "", today: str = "", progress=lambda s: None
     firewall = _says(runner, [FIREWALL, "--getglobalstate"], "firewall is enabled", "firewall is disabled")
     filevault = disk_encryption(runner)
     login, administrator = auto_login(root), admin()
+    startup = hardening.mac_startup(root, os.path.expanduser("~") if not root else "/Users/me")
     wide = {p["port"] for p in ports if p["bind"] == "all interfaces"}
     reachable_remote = {p["port"] for p in ports if p["bind"] != "loopback only"} & {22, 5900}
     obs: list[dict] = []
@@ -179,12 +180,14 @@ def collect(runner=run, root: str = "", today: str = "", progress=lambda s: None
                                    ("whether FileVault is on", filevault), ("whether automatic login is on", login), ("whether this account is an administrator", administrator)) if v is None]
     if not ports_read:
         unread.append("listening ports (netstat did not run, or its output was not understood)")
-    unread += ["the programs behind the ports, login items and startup entries (not built for macOS yet)", "whether a restart is pending"]
+    if startup is None:
+        unread.append("launch agents and daemons")
+    unread += ["the programs behind the ports, and login items added in System Settings (not built for macOS yet)", "whether a restart is pending"]
     progress(f"[posture] macOS {version or '?'}: {len(ports)} listening TCP sockets read")
     return posture.scrub({"platform": "macos", "scope": "user", "level": "quick", "version": version, "ports": ports, "portsRead": ports_read,
                           "updates": rel["lines"], "updateStatus": {"behind": rel["behind"], "support": rel["supported"]}, "gatekeeper": gatekeeper, "sip": sip,
                           "firewall": {"readable": True, "managers": [{"name": "macOS application firewall", "enabled": firewall}]}, "filevault": filevault,
-                          "autoLogin": login, "administrator": administrator, "ssh": {"installed": False, "settings": {}}, "services": {"available": False, "units": []},
+                          "autoLogin": login, "administrator": administrator, "startup": startup, "ssh": {"installed": False, "settings": {}}, "services": {"available": False, "units": []},
                           "observations": obs, "unreadable": unread})
 
 
@@ -199,7 +202,7 @@ def render(d: dict) -> str:
         L += ["", "LISTENING TCP PORTS  not read"]
     L += ["", f"FIREWALL  {word(d['firewall']['managers'][0]['enabled'])}", f"GATEKEEPER  {word(d['gatekeeper'])}", f"SYSTEM INTEGRITY PROTECTION  {word(d['sip'])}",
           f"FILEVAULT  {word(d['filevault'])}", f"AUTOMATIC LOGIN  {word(d['autoLogin'])}", f"THIS ACCOUNT IS AN ADMINISTRATOR  {word(d['administrator'], 'yes', 'no')}",
-          "", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
+          "", "LAUNCH AGENTS AND DAEMONS ADDED HERE  " + ("not read" if d.get("startup") is None else str(len(d["startup"])))] + [f"  {e}" for e in d.get("startup") or []] + ["", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
     if not d["observations"]:
         L.append("  nothing stood out in what could be read")
     for o in d["observations"]:

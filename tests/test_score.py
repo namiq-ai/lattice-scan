@@ -11,7 +11,8 @@ import tmpfold  # noqa: E402,F401
 from lattice_scan import cli, score as s  # noqa: E402
 
 GOOD_WIN = {"updateStatus": {"behind": False, "support": "ok"}, "restartPending": False, "antivirus": [{"name": "A", "state": "on", "outOfDate": False}],
-            "firewall": {"managers": [{"enabled": True}] * 3}, "remoteDesktop": False, "ports": [], "portsRead": True, "smb1": 0}
+            "firewall": {"managers": [{"enabled": True}] * 3}, "remoteDesktop": False, "ports": [], "portsRead": True, "smb1": 0,
+            "uac": True, "administrator": False, "startup": [], "strangers": []}
 
 
 def run(post, findings=(), fn=s.windows):
@@ -39,8 +40,14 @@ class Model(unittest.TestCase):
         self.assertEqual(r["label"], "")
         self.assertGreater(r["upTo"], r["score"])
 
+    def test_a_complete_reading_gets_a_label_only_when_the_unread_could_not_change_it(self):
+        self.assertEqual((run(GOOD_WIN)["score"], run(GOOD_WIN)["label"]), (100, "good"))
+        r = run({**GOOD_WIN, "uac": None, "startup": None, "strangers": None, "smb1": None, "administrator": None, "remoteDesktop": None})
+        self.assertEqual(r["label"], "")
+        self.assertIn("No label", s.render(r))
+
     def test_an_unbuilt_check_means_no_label(self):
-        r = run(GOOD_WIN)
+        r = run({}, fn=lambda p: s.linux(p, None, False))
         self.assertFalse(r["complete"])
         self.assertEqual(r["label"], "")
         self.assertIn("PARTIAL SCORE", s.render(r))

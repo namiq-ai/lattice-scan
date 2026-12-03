@@ -351,7 +351,7 @@ An id that matches a dependency by name was not read from Lattice (the read limi
 \fBlattice\-scan score\fR runs the recent scan and posture and gives one score out of 100 with the actions that raise it: updates and support 30, known exploited flaws 25,
 platform protection 15, exposure 15, hardening 15. A check that could not be read earns nothing. Where checks are not built for the system, the score is partial and has no label.
 It is held at 40 or less with no antivirus on, 50 when behind on updates or unsupported, 60 with an affected flaw past CISA's patch date. The score is computed locally and is in nothing that is sent.
-It is not proof that a machine cannot be attacked. Options: \fB\-\-details\fR also prints the full scan and posture text; \fB\-\-format\fR console|json; \fB\-\-no\-distro\fR; \fB\-\-quiet\fR.
+It is not proof that a machine cannot be attacked. Options: \fB\-\-details\fR also prints the full scan and posture text; \fB\-\-format\fR console|json; \fB\-\-no\-distro\fR; \fB\-\-quiet\fR; \fB\-\-accept\fR listeners|startup prints what is there now and, after you confirm (or with \fB\-\-yes\fR), records it as reviewed by you.
 .SH POSTURE
 .B lattice\-scan posture
 shows what this host exposes and runs, beyond what is installed. It only reads; it changes, kills and installs nothing, and nothing it finds is sent anywhere. It reports signals for a person to read. A signal is not a verdict, and each one says why it can be harmless; the tool does not detect incidents or decide that a host is compromised.

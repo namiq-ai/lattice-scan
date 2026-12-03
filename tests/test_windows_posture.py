@@ -32,6 +32,9 @@ class Reg:
     def exists(self, hive, path):
         return False
 
+    def values(self, hive, path):
+        return [(n, v) for (p, n), v in self.v.items() if p == path]
+
     def subkeys(self, hive, path):
         return sorted({p[len(path) + 1:].split("\\")[0] for p, _ in self.v if p.startswith(path + "\\")})
 

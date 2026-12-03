@@ -655,6 +655,31 @@ def observe(d: dict) -> list[dict]:
     return obs
 
 
+def linux_hardening(h: Host, d: dict, owners: Owners, images: dict[str, str]) -> dict:
+    """The score's hardening readings: root through Docker, running programs no package owns, and what was set to start by itself."""
+    from . import hardening
+    procs = d.get("processes") or processes(h, owners, images)
+    flagged = [r for r in procs.get("flagged") or [] if not r.get("package") and not r.get("where")]
+    cron = (d.get("persistence") or persistence(h, owners)).get("cronFilesNoPackage") if owners.manager else None
+    home = ""
+    for line in h.read("/etc/passwd").splitlines():
+        f = line.split(":")
+        if len(f) > 5 and f[2] == str(h.euid):
+            home = f[5]
+    if not home and str(h.base) == "/":      # an account from a directory service is not in the file
+        try:
+            import pwd
+            home = pwd.getpwuid(h.euid).pw_dir
+        except (ImportError, KeyError):
+            home = ""
+    rc, text = h.run(["sh", "-c", "crontab -l 2>&1"])
+    seen_all = bool(procs.get("readable")) and (h.is_root or h.p("/proc/1").exists())   # with nothing readable, or other users' processes hidden, "all belong" is not known
+    return {"dockerAccess": hardening.docker_access(h.run(["id", "-nG"]), h.is_root),
+            "unowned": sorted({str(r.get("exe") or r.get("name")) for r in flagged}) if owners.manager and (flagged or seen_all) else None,
+            "processesUnread": procs.get("unreadable", 0),
+            "startup": hardening.linux_startup(str(h.base), home, cron, (rc, text))}
+
+
 def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner=None, secrets: bool = False, updates: bool = False) -> dict:
     h = Host(base, euid, runner)
     owners = Owners(h)
@@ -690,6 +715,7 @@ def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner
         try:
             from . import linux_updates
             d["updates"] = linux_updates.collect(h, *linux_updates.today_and_now())
+            d["hardening"] = linux_hardening(h, d, owners, images)
         except Exception as e:  # noqa: BLE001
             d.setdefault("errors", []).append(f"updates: {type(e).__name__}")
     d["unreadable"] = sorted(h.unreadable)
@@ -742,6 +768,13 @@ def render(d: dict) -> str:
     if d.get("updates"):
         from . import linux_updates
         L += ["UPDATES AND ACCESS CONTROL"] + linux_updates.lines(d["updates"]) + [""]
+    if d.get("hardening"):
+        hard = d["hardening"]
+        items = hard.get("startup")
+        L.append("SET TO START BY ITSELF, ADDED ON THIS MACHINE  " + ("not read" if items is None else f"{len(items)} (read these before `score --accept startup`)"))
+        L += [f"  {i}" for i in items or []]
+        access = {True: "yes", False: "no", None: "not judged"}[hard.get("dockerAccess")]
+        L += [f"THIS ACCOUNT CAN ACT AS ROOT THROUGH DOCKER OR LXD  {access}", ""]
     s = d["ssh"]
     if not s.get("installed", True):
         L.append("SSH  no sshd_config found: no SSH server is configured here")

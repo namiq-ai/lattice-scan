@@ -2262,8 +2262,14 @@ def posture_data() -> dict | None:
     return data
 
 
+DESKTOP_PROGRAMS = ("google chrome", "microsoft edge", "mozilla firefox", "microsoft office", "adobe acrobat", "adobe reader", "winrar", "7-zip", "notepad++")
+
+
 def with_exposure(imp: dict, installed: list[str], inv: dict) -> dict:
     from . import exposure
+    if sys.platform == "win32" and installed and all(str(s).lower().startswith(DESKTOP_PROGRAMS) for s in installed):
+        imp["exposure"] = {"class": "unknown", "text": "a desktop program: such a flaw is usually reached through a page or file you open; whether it also listens was not checked", "listeners": []}
+        return imp
     if sys.platform in ("win32", "darwin"):
         system = "Windows" if sys.platform == "win32" else "macOS"
         imp["exposure"] = {"class": "unknown", "text": f"not labelled on {system} yet: run posture to see the listening ports", "listeners": []}
@@ -4377,11 +4383,59 @@ def linux_restart() -> tuple[bool | None, bool]:
     return (False if any(Path(w).exists() for w in writers) else None), True
 
 
+ACCEPTABLE = ("listeners", "startup")
+
+
+def accept_reviewed(keys: list[str], yes: bool = False) -> int:
+    """Record what is there now as reviewed by the person: shown first, so nothing is accepted unseen."""
+    from . import hardening, posture
+    if sys.platform == "win32":
+        from . import windows_posture
+        post = windows_posture.collect(progress=progress, today=TODAY)
+        found = {"listeners": post.get("strangers"), "startup": post.get("startup")}
+    elif sys.platform == "darwin":
+        from . import mac_posture
+        post = mac_posture.collect(today=TODAY, progress=progress)
+        found = {"startup": post.get("startup")}
+    else:
+        post = posture.collect(updates=True)
+        found = {"startup": (post.get("hardening") or {}).get("startup")}
+    rc = 0
+    private_dir()
+    for key in dict.fromkeys(keys):
+        items = found.get(key)
+        if items is None:
+            print(f"{key}: nothing to accept: it is not read on this system", file=sys.stderr)
+            rc = 3
+            continue
+        print(f"{key}, {len(items)}:")
+        for item in items:
+            print(f"  {item}")
+        if not yes:
+            if not sys.stdin.isatty():
+                print(f"{key}: nothing recorded. Read the list, then run again with --yes", file=sys.stderr)
+                rc = 3
+                continue
+            if input("Record all of these as reviewed by you? [y/N] ").strip().lower() != "y":
+                print(f"{key}: nothing recorded", file=sys.stderr)
+                rc = 3
+                continue
+        hardening.record(OUT, key, items, write_private)
+        print(f"{key}: recorded as reviewed")
+    if TEMP_RECORDS:
+        print("this run keeps its records in a temporary folder, so the acceptance will not be remembered: use --keep", file=sys.stderr)
+        rc = 3
+    return rc
+
+
 def cmd_score(a, scan_args) -> int:
     """The recent scan and posture in one run, ending in one score and the actions that raise it. The score is computed here and is in nothing that is sent."""
     import contextlib
     import io
-    from . import posture, score
+    from . import hardening, posture, score
+    if a.accept:
+        return accept_reviewed(a.accept, getattr(a, "yes", False))
+    kept = {k: hardening.accepted(OUT, k) for k in ACCEPTABLE}
     RESULT.clear()
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -4400,16 +4454,16 @@ def cmd_score(a, scan_args) -> int:
         if sys.platform == "win32":
             from . import windows_posture
             post = windows_posture.collect(progress=progress, today=TODAY)
-            more = score.windows(post)
+            more = score.windows(post, kept)
             shown = windows_posture.render(post)
         elif sys.platform.startswith("linux"):
             post = posture.collect(updates=True)
-            more = score.linux(post, *linux_restart())
+            more = score.linux(post, *linux_restart(), accepted=kept)
             shown = posture.render(post)
         elif sys.platform == "darwin":
             from . import mac_posture
             post = mac_posture.collect(today=TODAY, progress=progress)
-            more = score.macos(post)
+            more = score.macos(post, kept)
             shown = mac_posture.render(post)
         else:
             more = score.other_system(sys.platform)
@@ -4916,6 +4970,8 @@ def _main() -> int:
     gk.add_argument("--force", action="store_true", help="ask even though a key is already stored")
     sc = sub.add_parser("score", help="run the recent scan and posture together and give one score out of 100 with the actions that raise it; the score is not sent anywhere")
     sc.add_argument("--details", action="store_true", help="also print the full scan and posture text")
+    sc.add_argument("--accept", action="append", choices=["listeners", "startup"], help="print the listeners or startup entries there now and, after you confirm, record them as reviewed by you; no scan is run")
+    sc.add_argument("--yes", action="store_true", default=argparse.SUPPRESS, help="with --accept: record without asking (you have read the list)")
     sc.add_argument("--format", choices=["console", "json"], default="console", help="what to print (default console)")
     sc.add_argument("--no-distro", action="store_true", default=argparse.SUPPRESS, help="send nothing for the distribution's own verdict")
     sc.add_argument("--quiet", "-q", action="store_true", default=argparse.SUPPRESS, help="print no progress (also LATTICE_SCAN_PROGRESS=0)")

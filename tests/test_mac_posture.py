@@ -73,7 +73,7 @@ class Posture(unittest.TestCase):
         with tree("13.7.8", "someone") as d:
             p = mp.collect(runner(out), d, DAY, admin=lambda: True)
         checks, caps = score.macos(p)
-        self.assertEqual([x["key"] for x in checks if x["got"]], [])
+        self.assertEqual([x["key"] for x in checks if x["got"]], ["startup"])   # nothing was added to start by itself on this invented Mac
         self.assertEqual(caps[0][0], 50)
 
     def test_nothing_readable_earns_nothing(self):

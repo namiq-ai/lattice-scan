@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: hardening checks in `posture` and `score`: User Account Control, administrator use, startup entries, programs outside Windows and VPN programs listening, connected network type and inbound allow rules (Windows); root through Docker or LXD, running programs no package owns and things set to start by themselves (Linux); launch agents and daemons (macOS). Lists a tool cannot judge are accepted by a person with `score --accept`.
+
 - New: `posture` and `score` work on macOS: release and updates, Gatekeeper, System Integrity Protection, firewall, listening TCP ports, remote access, FileVault, automatic login and administrator use, read without sudo. Unreadable items are listed, never shown as on.
 
 - New: on Linux, `posture` and `score` report release support, waiting security updates, automatic security updates and AppArmor or SELinux, read without sudo. A count of no waiting updates is believed only from recent package lists that include a security source with nothing held back.
