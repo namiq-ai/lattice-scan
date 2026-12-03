@@ -24,6 +24,16 @@ dialog. For a Mac, a fix is judged per macOS release: Apple lists fixes only for
 background security improvement letter such as `(a)`, is reported as "undetermined", never as fixed. `--discover --all`, `posture` and `inventory --share` do not read a Mac yet
 and stop with a message and exit 3. macOS support is new and has been tried on hosted test machines only: treat a result as a lead, and tell us what you see.
 
+**On Windows.** You need Python 3.9 or newer. Check with `py --version`; to install it, run `winget install Python.Python.3.13` and open a new window. Windows support starts with version 1.2.0.
+
+```
+py -m pip install --upgrade lattice-scan
+py -m lattice_scan
+py -m lattice_scan posture
+```
+
+Use `py -m lattice_scan` if the `lattice-scan` command is not found. Until 1.2.0 is released, install from the source archive instead: `py -m pip install --force-reinstall https://github.com/namiq-ai/lattice-scan/archive/main.zip`
+
 On Debian and Ubuntu, from the signed apt repository:
 
 ```bash
