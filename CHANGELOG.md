@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-03
 
 - New: hardening checks in `posture` and `score`: User Account Control, administrator use, startup entries, programs outside Windows and VPN programs listening, connected network type and inbound allow rules (Windows); root through Docker or LXD, running programs no package owns and things set to start by themselves (Linux); launch agents and daemons (macOS). Lists a tool cannot judge are accepted by a person with `score --accept`.
 
