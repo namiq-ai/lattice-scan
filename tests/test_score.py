@@ -148,5 +148,34 @@ class Reviewed(unittest.TestCase):
         self.assertIsNone(wu.status({"version": "10.0.19045.7846", "server": False}, "2027-08-01")["support"])
 
 
+class Rechecked(unittest.TestCase):
+    def test_an_id_lattice_cannot_answer_for_is_not_clear(self):
+        row = ["CVE-2026-0009", "no", "-", "-", "-", "-", "-", "unlisted", "not in the graph"]
+        with mock.patch.object(cli, "state", return_value={}):
+            self.assertEqual(cli.score_findings([row])[2], 1)
+
+    def test_records_still_cap_when_the_scan_stops(self):
+        c, caps = s.exploited([{"cve": "CVE-1", "verdict": "in-range", "overdue": True, "recorded": True}], stale="the scan did not finish")
+        self.assertEqual((c[0]["got"], caps[0][0]), (0, 60))
+        self.assertIn("recorded earlier, not rechecked", c[0]["why"])
+
+    def test_ssh_includes_under_match_and_a_server_without_a_file(self):
+        import os, tempfile
+        from lattice_scan import posture
+        host = lambda d: posture.Host(d, 1000, lambda *a, **k: (1, ""))   # noqa: E731
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/etc/ssh")
+            os.makedirs(f"{d}/usr/sbin")
+            Path(f"{d}/usr/sbin/sshd").write_text("")
+            self.assertTrue(posture.sshd_config(host(d))["unread"])
+            Path(f"{d}/etc/ssh/sshd_config").write_text("PasswordAuthentication no\nMatch all\n Include extra.conf\n")
+            Path(f"{d}/etc/ssh/extra.conf").write_text("PasswordAuthentication yes\n")
+            self.assertEqual(posture.sshd_config(host(d))["loosened"], ["passwordauthentication"])
+
+    def test_loaded_rules_or_a_failed_docker_reading_are_not_judged(self):
+        self.assertIsNone(s.linux_firewall({"managers": [{"name": "ufw", "enabled": False}], "iptables": {"rules": 5}}))
+        self.assertEqual(s.risky_ports({"errors": ["published: OSError"]}, True)["state"], "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

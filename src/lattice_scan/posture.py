@@ -362,6 +362,14 @@ def sshd_config(h: Host) -> dict:
         except OSError:
             return True
 
+    def matched_file(path: str) -> None:
+        if blocked(path):
+            unread.append(path)
+        for line in h.read(path).splitlines():
+            m = re.match(r"(?i)\s*(passwordauthentication|permitrootlogin)(?:\s*=\s*|\s+)\"?yes\b", line)
+            if m:
+                loosened.add(m.group(1).lower())
+
     def load(path: str, depth: int = 0) -> None:
         if depth > 4:
             return
@@ -382,7 +390,11 @@ def sshd_config(h: Host) -> dict:
                 stop = True   # settings under Match apply to some connections only: they are not the global values
                 continue
             if stop:
-                if k in ("passwordauthentication", "permitrootlogin") and v.lower() == "yes":
+                if k == "include":
+                    for pat in v.split():
+                        for f in sorted(glob.glob(str(h.p(pat if pat.startswith("/") else "/etc/ssh/" + pat)))):
+                            matched_file("/" + os.path.relpath(f, str(h.base)))
+                elif k in ("passwordauthentication", "permitrootlogin") and v.lower() == "yes":
                     loosened.add(k)
                 continue
             if k == "include":
@@ -397,6 +409,10 @@ def sshd_config(h: Host) -> dict:
             if k in SSH_KEYS and k not in seen:
                 seen[k] = v
     load("/etc/ssh/sshd_config")
+    if not files and not unread:
+        load("/usr/etc/ssh/sshd_config")   # openSUSE keeps the shipped file here
+    if not files and not unread and any(h.p(b).exists() for b in ("/usr/sbin/sshd", "/usr/bin/sshd")):
+        unread.append("the SSH server's configuration (the server is installed, no file of it was found)")
     if unread:
         h.unreadable.add("SSH settings in " + ", ".join(unread[:4]))
     if not files:

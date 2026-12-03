@@ -47,7 +47,8 @@ def exploited(findings: list[dict] | None, not_compared: int = 0, unread: int = 
     unsure = [f for f in findings if f["verdict"] == "undetermined"]
     lost = min(25, PER_AFFECTED * len(hit) + PER_UNDETERMINED * len(unsure))
     held = 25 - lost if unread or stale else min(25 - lost, PER_UNDETERMINED * not_compared)
-    said = f"{len(hit)} affected and {len(unsure)} undetermined among the open findings and the recent known-exploited list"
+    old = sum(1 for f in hit if f.get("recorded"))
+    said = f"{len(hit)} affected" + (f" ({old} as recorded earlier, not rechecked in this run)" if old else "") + f" and {len(unsure)} undetermined among the open findings and the recent known-exploited list"
     said += f"; {not_compared} entries could not be compared" if not_compared else ""
     said += f"; {unread} possible matches were not read" if unread else ""
     said += f"; {stale}" if stale else ""
@@ -116,6 +117,7 @@ def risky_ports(post: dict, read: bool) -> dict:
     wide |= {p["port"] for p in post.get("published") or [] if not p.get("loopbackOnly") and p.get("proto") == "tcp"}
     risky = sorted(wide & set(posture.SENSITIVE_PORTS))
     docker_unread = any("published by containers" in str(u) for u in post.get("unreadable") or [])
+    docker_unread = docker_unread or any(str(e).startswith("published") for e in post.get("errors") or [])
     value = False if risky else None if not read or docker_unread else True
     return judged("exposure", "ports", 2, value, "no sensitive service port listens on all interfaces",
                   "listening on all interfaces: " + ", ".join(f"tcp/{p} ({posture.SENSITIVE_PORTS[p]})" for p in risky[:6]),
@@ -138,7 +140,11 @@ def linux_firewall(fw: dict) -> bool | None:
             seen.append(True)
         else:
             seen.append(None)   # an active nftables service can hold an empty rule set
-    return True if True in seen else False if seen and all(v is False for v in seen) else None
+    if True in seen:
+        return True
+    if (fw.get("iptables") or {}).get("rules") or (fw.get("nftables") or {}).get("ruleset"):
+        return None   # rules are loaded outside the managers: what they let in was not judged
+    return False if seen and all(v is False for v in seen) else None
 
 
 def linux(post: dict, restart: bool | None, restart_built: bool = True) -> tuple[list[dict], list[tuple[int, str]]]:

@@ -4337,7 +4337,7 @@ def score_findings(rows: list[list[str]], fresh: dict | None = None) -> tuple[li
     Every open or verified record counts, whether or not today's list held it. This run's own reading wins over the stored one; a finding not read again that was
     stored outside the range is undetermined, because the software may have changed since. A verified finding is affected: a person said so."""
     unchecked = sum(1 for r in rows if r[7] == "NOT CHECKED")
-    unread = sum(1 for r in rows if r[7] in ("skipped", "not read") and "may match" in str(r[8]))
+    unread = sum(1 for r in rows if r[7] == "unlisted" or r[7] in ("skipped", "not read") and "may match" in str(r[8]))   # "unlisted": matched here, but Lattice could not answer for it yet
     out = []
     for cve, f in state().items():
         if f.get("kind", "kev") != "kev" or f["status"] not in ("open", "verified"):
@@ -4350,7 +4350,7 @@ def score_findings(rows: list[list[str]], fresh: dict | None = None) -> tuple[li
         elif (refine(imp) or ("",))[0] in ("LIKELY FIXED", "VERIFY") or verdict not in ("in-range", "outside-range", "lead") or (verdict == "outside-range" and not new):
             verdict = "undetermined"
         due = str(imp.get("due") or f.get("due") or "")
-        out.append({"cve": cve, "verdict": verdict, "overdue": bool(due) and due < TODAY})
+        out.append({"cve": cve, "verdict": verdict, "overdue": bool(due) and due < TODAY, "recorded": not new})
     return out, unchecked, unread
 
 
@@ -4390,8 +4390,9 @@ def cmd_score(a, scan_args) -> int:
             print(f"stopped: {err}", file=sys.stderr)
             rc = 3
     scanned = buf.getvalue()
-    findings, unchecked, unread = (None, 0, 0) if rc not in (0, 1) else score_findings(RESULT.get("RESULT BY CVE", []), RESULT.get("impacts"))
-    stale, offline = ("", "") if findings is None else (score_stale(), offline_banner())
+    finished = rc in (0, 1)
+    findings, unchecked, unread = score_findings(RESULT.get("RESULT BY CVE", []), RESULT.get("impacts"))   # what is on record counts, and caps, whether or not the scan finished
+    stale, offline = (score_stale() if finished else "the scan did not finish"), offline_banner()
     checks, caps = score.exploited(findings, unchecked, unread, stale)
     post, shown = None, ""
     try:
@@ -4414,7 +4415,7 @@ def cmd_score(a, scan_args) -> int:
     result = score.total(checks + more[0], caps + more[1])
     if a.format == "json":
         print(json.dumps({"schema": "lattice-scan-score/1", "tool": f"lattice-scan {__version__}", "on": TODAY, "scanExitCode": rc, **result}, indent=1))
-        return 0 if findings is not None else 3
+        return 0 if finished else 3
     if a.details:
         print(scanned)
         print(shown)
@@ -4424,7 +4425,7 @@ def cmd_score(a, scan_args) -> int:
     print(score.render(result))
     if not a.details:
         print(f"\nFull scan and posture text: {command()} score --details")
-    return 0 if findings is not None else 3
+    return 0 if finished else 3
 
 
 def cmd_posture(a) -> int:
