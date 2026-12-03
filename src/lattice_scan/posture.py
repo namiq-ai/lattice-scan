@@ -655,6 +655,24 @@ def observe(d: dict) -> list[dict]:
     return obs
 
 
+def linux_hardening(h: Host, d: dict, owners: Owners, images: dict[str, str]) -> dict:
+    """The score's hardening readings: root through Docker, running programs no package owns, and what was set to start by itself."""
+    from . import hardening
+    procs = d.get("processes") or processes(h, owners, images)
+    flagged = [r for r in procs.get("flagged") or [] if not r.get("package") and not r.get("where")]
+    cron = (d.get("persistence") or persistence(h, owners)).get("cronFilesNoPackage") if owners.manager else None
+    home = ""
+    for line in h.read("/etc/passwd").splitlines():
+        f = line.split(":")
+        if len(f) > 5 and f[2] == str(h.euid):
+            home = f[5]
+    rc, text = h.run(["crontab", "-l"])
+    return {"dockerAccess": hardening.docker_access(h.run(["id", "-nG"]), h.is_root),
+            "unowned": sorted({str(r.get("exe") or r.get("name")) for r in flagged}) if owners.manager else None,
+            "processesUnread": procs.get("unreadable", 0),
+            "startup": hardening.linux_startup(str(h.base), home, cron, (0 if rc == 0 else 1 if rc > 0 else -1, text))}
+
+
 def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner=None, secrets: bool = False, updates: bool = False) -> dict:
     h = Host(base, euid, runner)
     owners = Owners(h)
@@ -690,6 +708,7 @@ def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner
         try:
             from . import linux_updates
             d["updates"] = linux_updates.collect(h, *linux_updates.today_and_now())
+            d["hardening"] = linux_hardening(h, d, owners, images)
         except Exception as e:  # noqa: BLE001
             d.setdefault("errors", []).append(f"updates: {type(e).__name__}")
     d["unreadable"] = sorted(h.unreadable)

@@ -9,7 +9,7 @@ Rules that keep it honest:
 - the score is not proof that a machine cannot be attacked, and is never worded so."""
 from __future__ import annotations
 
-from . import posture
+from . import hardening, posture
 
 AREAS = (("updates", "Updates and support", 30), ("exploited", "Known exploited flaws", 25), ("protection", "Platform protection", 15),
          ("exposure", "Exposure", 15), ("hardening", "Hardening", 15))
@@ -25,6 +25,15 @@ def check(area: str, key: str, points: int, state: str, why: str, action: str = 
         got = points if state == "pass" else 0
     return {"area": area, "key": key, "points": points, "state": state, "got": got, "pending": points - got if state == "unknown" else 0, "why": why,
             "action": action if state in ("fail", "unknown") else ""}
+
+
+def review(area: str, key: str, points: int, what: str, items: list[str] | None, kept: set[str] | None) -> dict:
+    """A list a person judges: earned while nothing in it is unaccepted."""
+    value, open_ = hardening.reviewed(items, kept)
+    listed = ", ".join(i.split(" [")[0] for i in open_[:4]) + (" ..." if len(open_) > 4 else "")
+    return judged(area, key, points, value, f"{what}: nothing that you have not accepted", f"{what}: new since you accepted: {listed}",
+                  f"{what}: " + ("not read" if items is None else f"{len(open_)} not yet reviewed: {listed}"),
+                  f"Look at each in `posture`; remove what you do not need, then run `score --accept {key}`" if items is not None else f"Look at why {what} could not be read")
 
 
 def unbuilt(area: str, key: str, points: int, what: str) -> dict:
@@ -71,7 +80,7 @@ def exploited(findings: list[dict] | None, not_compared: int = 0, unread: int = 
 
 # ---------------------------------------------------------------- Windows
 
-def windows(post: dict) -> tuple[list[dict], list[tuple[int, str]]]:
+def windows(post: dict, accepted: dict | None = None) -> tuple[list[dict], list[tuple[int, str]]]:
     c: list[dict] = []
     caps: list[tuple[int, str]] = []
     up = post.get("updateStatus") or {}
@@ -104,13 +113,16 @@ def windows(post: dict) -> tuple[list[dict], list[tuple[int, str]]]:
     c.append(judged("exposure", "remote", 4, None if rdp is None else not rdp, "Remote Desktop is off", "Remote Desktop is on", "Remote Desktop could not be read",
                     "Turn Remote Desktop off if you do not use it"))
     c.append(risky_ports(post, bool(post.get("portsRead"))))
-    c.append(unbuilt("exposure", "listeners", 2, "unfamiliar listening programs"))
+    kept = accepted or {}
+    c.append(review("exposure", "listeners", 2, "programs outside Windows listening", post.get("strangers"), kept.get("listeners")))
     smb = post.get("smb1")
     c.append(judged("hardening", "smb1", 4, None if smb is None else smb == 0, "SMB 1 is set off", "SMB 1 is on", "no SMB 1 setting was found",
                     "Check Windows Features and turn off 'SMB 1.0/CIFS File Sharing Support'"))
-    c.append(unbuilt("hardening", "uac", 4, "User Account Control"))
-    c.append(unbuilt("hardening", "admin", 4, "daily use of an administrator account"))
-    c.append(unbuilt("hardening", "startup", 3, "startup entries"))
+    c.append(judged("hardening", "uac", 4, post.get("uac"), "User Account Control is on", "User Account Control is off", "User Account Control could not be read", "Turn User Account Control on"))
+    admin = post.get("administrator")
+    c.append(judged("hardening", "admin", 4, None if admin is None else not admin, "this account is not an administrator", "this account is an administrator",
+                    "whether this account is an administrator was not read", "Use a standard account day to day"))
+    c.append(review("hardening", "startup", 3, "startup entries", post.get("startup"), kept.get("startup")))
     return c, caps
 
 
@@ -149,7 +161,7 @@ def linux_firewall(fw: dict) -> bool | None:
     return False if seen and all(v is False for v in seen) else None
 
 
-def linux(post: dict, restart: bool | None, restart_built: bool = True) -> tuple[list[dict], list[tuple[int, str]]]:
+def linux(post: dict, restart: bool | None, restart_built: bool = True, accepted: dict | None = None) -> tuple[list[dict], list[tuple[int, str]]]:
     u = post.get("updates")
     caps: list[tuple[int, str]] = []
     rel = (u or {}).get("release") or {}
@@ -207,14 +219,21 @@ def linux(post: dict, restart: bool | None, restart_built: bool = True) -> tuple
                     "the program behind some listeners could not be read as this user", "Find out what each program is; stop it if it is not needed"))
     c.append(judged("hardening", "rootlogin", 4, None if root is None else not root, "root cannot log in over SSH with a password", "SSH lets root log in with a password",
                     "the SSH settings could not all be read, or a Match block allows it", "Set `PermitRootLogin no`"))
-    c += [unbuilt("hardening", "docker", 4, "accounts with root through Docker"), unbuilt("hardening", "unowned", 4, "running programs no package owns"),
-          unbuilt("hardening", "startup", 3, "startup entries")]
+    hard = post.get("hardening") or {}
+    access = hard.get("dockerAccess")
+    c.append(judged("hardening", "docker", 4, None if access is None else not access, "this account cannot act as root through Docker or LXD", "this account can act as root through Docker or LXD",
+                    "group membership was not judged (running as root, or not read)", "Remove the account from the docker and lxd groups if it does not need them"))
+    unowned = hard.get("unowned")
+    value = False if unowned else None if unowned is None or hard.get("processesUnread") else True
+    c.append(judged("hardening", "unowned", 4, value, "every running program belongs to a package", "no package owns: " + ", ".join((unowned or [])[:4]),
+                    "not every running program could be read as this user", "Find out what each is (see `posture --deep`)"))
+    c.append(review("hardening", "startup", 3, "things set to start by themselves", hard.get("startup"), (accepted or {}).get("startup")))
     return c, caps
 
 
 # ---------------------------------------------------------------- macOS
 
-def macos(post: dict) -> tuple[list[dict], list[tuple[int, str]]]:
+def macos(post: dict, accepted: dict | None = None) -> tuple[list[dict], list[tuple[int, str]]]:
     up = post.get("updateStatus") or {}
     behind, support = up.get("behind"), up.get("support")
     if support is False and behind is False:
@@ -242,7 +261,7 @@ def macos(post: dict) -> tuple[list[dict], list[tuple[int, str]]]:
     c.append(judged("hardening", "autologin", 4, None if login is None else not login, "automatic login is off", "automatic login is on", "automatic login could not be read", "Turn automatic login off"))
     c.append(judged("hardening", "admin", 4, None if admin is None else not admin, "this account is not an administrator", "this account is an administrator",
                     "whether this account is an administrator was not read", "Use a standard account day to day"))
-    c.append(unbuilt("hardening", "startup", 3, "login and startup items"))
+    c.append(review("hardening", "startup", 3, "launch agents and daemons", post.get("startup"), (accepted or {}).get("startup")))
     return c, caps
 
 
@@ -266,14 +285,16 @@ def total(checks: list[dict], caps: list[tuple[int, str]]) -> dict:
     lifting = {k for lim, why in caps for k in (capped_by["protection"] if lim == CAP_NO_ANTIVIRUS else capped_by["updates"] if lim == CAP_UPDATES else capped_by["exploited"])}
     keys = [c["key"] for c in checks if c["action"]]
     order = sorted(range(len(actions)), key=lambda i: (keys[i] not in lifting, actions[i]["unchecked"], -actions[i]["gain"]))
-    return {"score": score, "confirmed": confirmed, "upTo": min(possible, cap), "checkable": checkable, "complete": complete,
-            "label": next(w for floor, w in LABELS if score >= floor) if complete else "", "caps": [{"limit": a, "why": b} for a, b in sorted(caps)],
+    word = lambda n: next(w for floor, w in LABELS if n >= floor)   # noqa: E731
+    top = min(possible, cap)
+    return {"score": score, "confirmed": confirmed, "upTo": top, "checkable": checkable, "complete": complete,
+            "label": word(score) if complete and word(score) == word(top) else "", "caps": [{"limit": a, "why": b} for a, b in sorted(caps)],
             "areas": areas, "checks": checks, "actions": [actions[i] for i in order]}
 
 
 def render(r: dict) -> str:
     if r["complete"]:
-        head = f"LATTICE SCORE  {r['score']} of 100: {r['label']}"
+        head = f"LATTICE SCORE  {r['score']} of 100" + (f": {r['label']}" if r["label"] else ". No label: what could not be read would change it.")
     else:
         head = f"PARTIAL SCORE  {r['score']} of {r['checkable']} checkable points (the full model has 100; {100 - r['checkable']} are not built for this system). No good or bad label."
     L = [head]

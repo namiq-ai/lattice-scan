@@ -58,6 +58,16 @@ class Registry:
         except OSError:
             return None
 
+    def values(self, hive: str, path: str) -> list[tuple[str, object]] | None:
+        """Every (name, value) of a key; [] when there is no such key; None when it cannot be read."""
+        try:
+            with self._open(hive, path) as k:
+                return [self.w.EnumValue(k, i)[:2] for i in range(self.w.QueryInfoKey(k)[1])]
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+
     def subkeys(self, hive: str, path: str) -> list[str]:
         out: list[str] = []
         try:

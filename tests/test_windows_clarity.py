@@ -136,6 +136,9 @@ class Messages(unittest.TestCase):
         with mock.patch.object(cli.sys, "platform", "win32"):
             self.assertEqual(cli.command(), "py -m lattice_scan")
             self.assertIn("not labelled on Windows yet", cli.with_exposure({}, ["some tool"], inv)["exposure"]["text"])
+            said = cli.with_exposure({}, ["Google Chrome 1.0"], inv)["exposure"]
+            self.assertEqual(said["class"], "unknown")
+            self.assertIn("page or file you open", said["text"])
 
     def test_every_programs_result_is_named(self):
         inv = inventory({"google chrome": "158.0.8127.89", "microsoft edge": "158.0.4370.45"})
