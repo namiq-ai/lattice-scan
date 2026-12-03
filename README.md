@@ -15,8 +15,9 @@ pipx install lattice-scan                    # or: pip install lattice-scan
 ```
 
 **Platforms.** Linux (Debian and Ubuntu are tested), macOS 12 and later, and, newly, Windows. On Windows the tool reads the Windows build, Microsoft Defender, Click-to-Run
-Office and the installed programs from the registry, and `posture` reports remote desktop, the firewall, listening ports, Defender and a pending restart (`netstat` and `tasklist`
-are the only programs it runs). `--discover --all`, `--report`, `--exposed`, `posture --attack`, `inventory --share` and container images are not available on Windows yet. Programs from the Microsoft Store and
+Office and the installed programs from the registry, and says when the build is behind a published security update or its release is no longer supported. `posture`
+reports update state, antivirus, remote desktop, the firewall, listening ports, Defender and a pending restart (`netstat`, `tasklist` and one fixed Windows Security query
+through PowerShell are the only programs it runs). `--discover --all`, `--report`, `--exposed`, `posture --attack`, `inventory --share` and container images are not available on Windows yet. Programs from the Microsoft Store and
 portable programs are not read, and a Microsoft CVE the tool cannot place is listed as NOT CHECKED. Windows support
 has been tried on hosted test machines only: treat a result as a lead. On a Mac the tool reads the operating system version, the apps in /Applications and
 /System/Applications, and the Homebrew Cellar folder names, all from files; it never runs `brew` and never opens a folder macOS protects with a permission

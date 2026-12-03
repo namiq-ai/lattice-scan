@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 NamiQ LLC
-"""What a Windows PC exposes: remote desktop, firewall profiles, listening ports, Defender real-time protection, SMB 1 and a pending restart. Read only.
+"""What a Windows PC exposes: update state, antivirus, remote desktop, firewall profiles, listening ports, Defender real-time protection, SMB 1 and a pending restart. Read only.
 
-Settings come from the registry. Listening sockets come from netstat and program names from tasklist, both run by their full path in System32: a bare name would
-let a file in the current folder run in their place. What cannot be read is listed under NOT READ and is never turned into an all-clear."""
+Settings come from the registry. Listening sockets come from netstat, program names from tasklist, and the antivirus products from one fixed Windows Security query
+through PowerShell; all three are run by their full path in System32: a bare name would let a file in the current folder run in their place. What cannot be read is listed under NOT READ and is never turned into an all-clear."""
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import io
 import ntpath
 import os
 import subprocess
 
-from . import posture, windows
+from . import posture, windows, windows_updates
 from .windows import HKLM
 
 FIREWALL = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
@@ -72,6 +73,28 @@ def parse_tasklist(text: str) -> dict[int, str]:
     return {int(r[1]): r[0] for r in csv.reader(io.StringIO(text)) if len(r) > 1 and r[1].isdigit()}
 
 
+AV_QUERY = "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | ForEach-Object { '{0}|{1}' -f $_.displayName, $_.productState }"
+AV_STATE = {0: "off", 1: "on", 2: "snoozed", 3: "expired"}
+
+
+def parse_antivirus(text: str) -> list[dict]:
+    """Rows of `name|productState`. Bits 12 to 15 of the state say whether the product is on; 0x10 that its definitions are out of date."""
+    out = []
+    for line in text.splitlines():
+        name, _, state = line.strip().rpartition("|")
+        if windows.text(name) and state.isdigit():
+            n = int(state)
+            out.append({"name": windows.text(name), "state": AV_STATE.get((n >> 12) & 0xF, "unknown"), "outOfDate": bool(n & 0x10)})
+    return out
+
+
+def antivirus(runner) -> list[dict] | None:
+    """The antivirus products Windows Security knows, or None when the list cannot be read (a server has none to ask)."""
+    shell = system32(r"WindowsPowerShell\v1.0\powershell.exe")
+    rc, text = runner([shell, "-NoProfile", "-NonInteractive", "-Command", AV_QUERY]) if shell else (-1, "")
+    return (parse_antivirus(text) or None) if rc == 0 else None
+
+
 def setting(reg, policy_path: str, path: str, name: str) -> tuple[int | None, bool]:
     """(value, read). A group policy wins over the local setting."""
     v = reg.value(HKLM, policy_path, name)
@@ -81,8 +104,9 @@ def setting(reg, policy_path: str, path: str, name: str) -> tuple[int | None, bo
     return (v, True) if isinstance(v, int) else (None, False)
 
 
-def collect(reg=None, runner=run, progress=lambda s: None) -> dict:
+def collect(reg=None, runner=run, progress=lambda s: None, today: str = "") -> dict:
     reg = reg or windows.Registry()
+    today = today or dt.date.today().isoformat()
     unread: list[str] = []
     obs: list[dict] = []
 
@@ -130,17 +154,38 @@ def collect(reg=None, runner=run, progress=lambda s: None) -> dict:
             add("note", "remote desktop", "Remote Desktop is on" + ("." if got else "; whether it requires sign-in first could not be read.") + " It is a common way in when reachable from the internet.",
                 "If you do not use it, turn it off in Settings > System > Remote Desktop. Never forward its port on your router.")
     v, read = setting(reg, REALTIME_POLICY, REALTIME, "DisableRealtimeMonitoring")
-    if read and v == 1:
-        realtime = "off"
-        add("attention", "defender", "Microsoft Defender real-time protection is turned off. (That is expected when another antivirus product is in use.)",
-            "If you have no other antivirus, turn it on in Windows Security > Virus & threat protection.")
-    else:
-        realtime = "on" if read else "unknown"
-        if not read:
+    realtime = "off" if read and v == 1 else "on" if read else "unknown"
+    products = antivirus(runner)
+    active = [p for p in products or [] if p["state"] == "on"]
+    others = [p["name"] for p in active if "defender" not in p["name"].lower()]
+    turn_on = "Open Windows Security > Virus & threat protection and make sure one antivirus is on and current."
+    if products is None:
+        unread.append("which antivirus is active (the Windows Security list could not be read)")
+        if realtime == "off":
+            add("attention", "antivirus", "Microsoft Defender real-time protection is turned off, and no other antivirus could be confirmed.", turn_on)
+        elif realtime == "unknown":
             unread.append("whether Defender real-time protection is on (no setting says so; check Windows Security)")
+    elif not active:
+        add("attention", "antivirus", "Windows Security reports no antivirus as on" + (", and Defender real-time protection is turned off." if realtime == "off" else "."), turn_on)
+    elif realtime == "off":
+        if others:
+            add("note", "antivirus", f"Microsoft Defender real-time protection is turned off; Windows Security reports {', '.join(others)} as on.", "Check that it is the product you mean to use.")
+        else:
+            add("attention", "antivirus", "A setting says Defender real-time protection is turned off, while Windows Security lists it as on: check which is true.", turn_on)
+    stale = [p["name"] for p in active if p["outOfDate"]]
+    if stale:
+        add("attention", "antivirus", f"Out-of-date definitions are reported for: {', '.join(stale)}.", "Update the antivirus.")
+    osr = windows.read_os(reg)
+    updates = windows_updates.status(osr, today)
+    installed = windows_updates.last_installed(reg, HKLM)
+    if updates["attention"]:
+        add("attention", "updates", " ".join(updates["lines"]).replace(" " + windows_updates.CHECK, ""), windows_updates.CHECK)
+    if not installed:
+        unread.append("the day the last cumulative update was installed")
+    unread.append("whether this PC is enrolled in Extended Security Updates")
     smb, read = setting(reg, SMB, SMB, "SMB1")
     if not read:
-        unread.append("whether the old SMB 1 protocol is on (no setting says so; check Windows Features)")
+        unread.append("whether the old SMB 1 protocol is on (its setting was not found on this PC; check Windows Features)")
     elif smb == 1:
         add("attention", "smb", "The old SMB 1 file-sharing protocol is switched on for this PC.", "Turn off 'SMB 1.0/CIFS File Sharing Support' in Windows Features.")
     wide = {p["port"] for p in ports if p["proto"] == "tcp" and p["bind"] == "all interfaces"}
@@ -154,6 +199,7 @@ def collect(reg=None, runner=run, progress=lambda s: None) -> dict:
     progress(f"[posture] {len(ports)} listening sockets read")
     return posture.scrub({"platform": "windows", "scope": "user", "level": "quick", "ports": ports, "portsRead": ports_read,
                           "firewall": {"readable": True, "managers": managers}, "remoteDesktop": rdp, "defenderRealtime": realtime, "restartPending": restart,
+                          "antivirus": products, "updates": updates["lines"], "lastUpdateInstalled": installed,
                           "ssh": {"installed": False, "settings": {}}, "services": {"available": False, "units": []}, "observations": obs, "unreadable": unread})
 
 
@@ -174,7 +220,11 @@ def render(d: dict) -> str:
     L += [f"  {m['name']}: " + ("on" if m["enabled"] else "off" if m["enabled"] is False else "not read") for m in d["firewall"]["managers"]]
     word = {True: "on", False: "off", None: "not read"}
     L += ["", f"REMOTE DESKTOP  {word[d['remoteDesktop']]}", f"DEFENDER REAL-TIME PROTECTION  {d['defenderRealtime']} (as set; the service itself is not checked)",
-          f"RESTART PENDING  {'yes' if d['restartPending'] else 'no sign of one'}", "", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
+          f"RESTART PENDING  {'yes' if d['restartPending'] else 'no sign of one'}", "", "ANTIVIRUS  (as Windows Security reports it)"]
+    products = d.get("antivirus")
+    L += [f"  {p['name']}: {p['state']}" + (", definitions out of date" if p["outOfDate"] else "") for p in products] if products else ["  not read"]
+    L += ["", "WINDOWS UPDATES", f"  last cumulative update installed: {d.get('lastUpdateInstalled') or 'not read'}"] + [f"  {x}" for x in d.get("updates") or []]
+    L += ["", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
     if not d["observations"]:
         L.append("  nothing stood out in what could be read")
     for o in d["observations"]:

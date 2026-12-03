@@ -32,6 +32,9 @@ class Reg:
     def exists(self, hive, path):
         return False
 
+    def subkeys(self, hive, path):
+        return sorted({p[len(path) + 1:].split("\\")[0] for p, _ in self.v if p.startswith(path + "\\")})
+
 
 def fw(state):
     return {(f"{wp.FIREWALL}\\{key}", "EnableFirewall"): state for _, key, _ in wp.PROFILES}
