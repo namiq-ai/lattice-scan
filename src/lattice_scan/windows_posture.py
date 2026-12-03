@@ -11,6 +11,7 @@ import datetime as dt
 import io
 import ntpath
 import os
+import re
 import subprocess
 
 from . import posture, windows, windows_updates
@@ -157,14 +158,12 @@ def collect(reg=None, runner=run, progress=lambda s: None, today: str = "") -> d
     realtime = "off" if read and v == 1 else "on" if read else "unknown"
     products = antivirus(runner)
     active = [p for p in products or [] if p["state"] == "on"]
-    others = [p["name"] for p in active if "defender" not in p["name"].lower()]
+    others = [p["name"] for p in active if not re.search(r"\b(microsoft|windows) defender\b", p["name"], re.I)]   # "Bitdefender" is another product
     turn_on = "Open Windows Security > Virus & threat protection and make sure one antivirus is on and current."
     if products is None:
         unread.append("which antivirus is active (the Windows Security list could not be read)")
         if realtime == "off":
             add("attention", "antivirus", "Microsoft Defender real-time protection is turned off, and no other antivirus could be confirmed.", turn_on)
-        elif realtime == "unknown":
-            unread.append("whether Defender real-time protection is on (no setting says so; check Windows Security)")
     elif not active:
         add("attention", "antivirus", "Windows Security reports no antivirus as on" + (", and Defender real-time protection is turned off." if realtime == "off" else "."), turn_on)
     elif realtime == "off":
@@ -172,6 +171,8 @@ def collect(reg=None, runner=run, progress=lambda s: None, today: str = "") -> d
             add("note", "antivirus", f"Microsoft Defender real-time protection is turned off; Windows Security reports {', '.join(others)} as on.", "Check that it is the product you mean to use.")
         else:
             add("attention", "antivirus", "A setting says Defender real-time protection is turned off, while Windows Security lists it as on: check which is true.", turn_on)
+    if realtime == "unknown":
+        unread.append("whether Defender real-time protection is on (no setting says so; check Windows Security)")
     stale = [p["name"] for p in active if p["outOfDate"]]
     if stale:
         add("attention", "antivirus", f"Out-of-date definitions are reported for: {', '.join(stale)}.", "Update the antivirus.")

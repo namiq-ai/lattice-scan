@@ -30,7 +30,11 @@ CHECK = "Run Windows Update (Settings > Windows Update, or Update & Security on 
 
 def _support(server: bool, build: int, edition: str, today: str) -> tuple[str, bool]:
     """(what to say about the release's support, whether it needs attention); ("", False) where this table does not know."""
-    e = edition.lower().removesuffix("n")
+    e = edition.lower().replace("eval", "")      # EnterpriseSEval is the long-term edition on trial
+    if e.endswith("n") and not e.endswith("ion"):   # the N editions; "Education" and "ProfessionalEducation" end in n by themselves
+        e = e[:-1]
+    if e == "iotenterprisesk":
+        return ("", False)   # a subscription variant whose dates this table does not hold
     ltsc = e in LTSC
 
     def until(day: str) -> tuple[str, bool]:

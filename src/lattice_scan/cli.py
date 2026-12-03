@@ -1819,27 +1819,19 @@ def unnamed_product(entry: dict) -> bool:
     return bool(re.match(r"\s*multiple\b", str(entry.get("product", "")), re.I))
 
 
-def vendor_installed(vendor: str, inv: dict) -> bool:
-    """Does any installed name carry the vendor's name ("Check Point": both words in one name, or written together)? True when there is no vendor to look for."""
-    tokens = [t for t in re.findall(r"[a-z0-9]+", vendor.lower()) if t not in ("inc", "corp", "corporation", "project", "foundation")]
-    if not tokens or tokens == ["unknown"]:
-        return True
-    names = list(inv.get("packages") or {}) + list(inv.get("snaps") or {}) + [str(i).split("@")[0] for i in inv.get("images") or []]
-    for ref, d in (inv.get("imageDetails") or {}).items():
-        names += [ref, d.get("name", "")] + list((d.get("packages") or {}).keys())
-    joined = "".join(tokens)
-    for n in names:
-        have = re.findall(r"[a-z]+|[0-9]+", str(n).lower())
-        if all(t in have for t in tokens) or (len(joined) >= 5 and joined in re.sub(r"[^a-z0-9]", "", str(n).lower())):
-            return True
-    return False
+def component_absent_why(entry: dict, inv: dict) -> str:
+    """The identity list's reason when the package is installed but not the component the flaw is in; "" otherwise."""
+    if not entry.get("cve"):
+        return ""
+    ident = identity_match(dict(entry), inv)
+    return ident[1] if ident is not None and ident[0] == "absent" else ""
 
 
 def not_checked_why(entry: dict, inv: dict) -> str:
     if inv.get("family") == "windows" and str(entry.get("vendor", "")).lower() == "microsoft":
         return "this tool cannot tell whether this Microsoft product or Windows part is on this PC; read the advisory"
     if unnamed_product(entry):
-        return "CISA names no single product for it, and the vendor's software is installed; read the advisory"
+        return f"CISA names no single product ({entry.get('product', '')}), so nothing could be compared; read the advisory"
     return "its product name has no word this tool can compare with an installed name; read the advisory"
 
 
@@ -1852,7 +1844,7 @@ def not_checked(entry: dict, inv: dict) -> bool:
     if entry.get("matchBasis") == "component-absent":
         return False
     if unnamed_product(entry):
-        return vendor_installed(str(entry.get("vendor", "")), inv)
+        return not component_absent_why(entry, inv)   # nothing was compared, and a vendor's absence cannot be shown from names: never ruled out
     if words(str(entry.get("product", "")).lower()):
         return False
     vendor = words(str(entry.get("vendor", "")).lower())
@@ -2874,7 +2866,7 @@ def cmd_run(a) -> int:
                     again_hits.append((e, why, imp))
             seen.add(cve)
         distribution_verdicts(a, lat, inv, hits + again_hits, rows)
-        vendor_build_checks(inv, hits + again_hits, rows)
+        vendor_build_checks(inv, hits + again_hits, rows, {x["cve"] for x, _, _ in again_hits})
     except LatticeError as err:
         write_private(seen_f, json.dumps(sorted(seen)))
         scanlog(f"STOPPED after {read} read, {len(hits)} candidates: {err}")
@@ -3589,11 +3581,11 @@ def command() -> str:
 
 def why_not(entry: dict, inv: dict) -> str:
     """Why a CISA entry matched nothing here: the distinctive words of its product, and which of them this machine has."""
+    absent = component_absent_why(entry, inv)   # the package IS installed and named by the list: the flaw's component is not
+    if absent:
+        return f"its package is installed, but not the component the flaw is in ({absent})"
     if unnamed_product(entry):
-        said = f"CISA names no single product ({entry.get('product', '')})"
-        if vendor_installed(str(entry.get("vendor", "")), inv):
-            return f"NOT CHECKED: {said} and the vendor's software is installed"
-        return f"{said}, and the vendor's name ({str(entry.get('vendor', '')).lower()}) is not among the installed names"
+        return f"NOT CHECKED: CISA names no single product ({entry.get('product', '')}), so nothing could be compared"
     want = words(entry.get("product", "").lower())
     if not want:
         vendor = words(entry.get("vendor", "").lower())
@@ -3767,7 +3759,7 @@ def cmd_recent(a) -> int:
     crit = 0 if a.no_critical else len(feed["critical"])
     head = (f"recent {TODAY} ({getattr(a, 'window_name', None) or a.period}, {feed['from'] or '?'} to {feed['to'] or '?'}): {len(feed['exploited'])} exploited and {len(feed['critical'])} critical CVEs read from namiq.io "
             f"(as of {feed['asOf'] or '?'}). Checked against this host's software: exploited {considered - len(look) - len(unread) - len(unchecked)} ruled out, {len(look) + len(unread)} may match"
-            + (f", {len(unchecked)} not checked (no word to compare)" if unchecked else "") + "; "
+            + (f", {len(unchecked)} not checked (nothing to compare)" if unchecked else "") + "; "
             + (f"critical {crit - watch - crit_unplaced} ruled out, {watch} may match" + (f", {crit_unplaced} not checked" if crit_unplaced else "") if not a.no_critical else "critical not checked (--no-critical)") + ".")
     if unread:
         head += f" {len(unread)} may match but were not read (--max-read {cap}); they are listed as skipped."
@@ -3976,37 +3968,59 @@ def changelog_checked(installed: list[str], inv: dict) -> bool:
 VENDOR_BUILDS = {"google-chrome-stable": "google/chrome"}
 
 
-def vendor_build_checks(inv: dict, found: list, rows: list) -> None:
-    """Google's own Chrome package is judged against NVD's Chrome range, and its result is named in the version check. Inside the range, the entry is a
-    candidate whatever the distribution said about other packages; where it cannot be compared, the entry is never shown as fixed."""
+def vendor_copies(imp: dict, name: str, inv: dict) -> list[tuple[str, str, str]]:
+    """(the installed string, version, image or "") for each copy of a vendor's package among what matched: on the host and inside container images."""
+    from .scan_report_flow import entry_parts
+    out = []
+    for s in imp.get("installed") or []:
+        got, version, image = entry_parts(s)
+        if got == name:
+            out.append((s, version if image else str((inv.get("packages") or {}).get(name) or version), image))
+    return out
+
+
+def vendor_build_checks(inv: dict, found: list, rows: list, recorded: set | None = None) -> None:
+    """Google's own Chrome package, on the host or inside an image, is judged against NVD's Chrome range, and each copy is named in the version check. A copy
+    inside the range keeps the entry a candidate whatever the distribution said about other packages; a copy that cannot be compared means it is never shown fixed."""
     for e, _, imp in found:
         for name, product in VENDOR_BUILDS.items():
-            mine = [s for s in imp.get("installed") or [] if s.startswith(name + " ") and "(image " not in s]
+            copies = vendor_copies(imp, name, inv)
             before = imp.get("versionCheck") or {}
-            if not mine or before.get("verdict") == "lead":
+            if not copies or before.get("verdict") == "lead":
                 continue
-            raw = str((inv.get("packages") or {}).get(name) or mine[0].split(" ", 1)[1])
             rs = [r for r in e.get("ranges") or [] if str(r.get("product", "")).lower() == product]
-            v = upstream(raw)
-            res = [in_range(v, r) for r in rs] if v else []
-            if any(res):
-                kind, said = "in-range", f"{name} {raw} is inside {product} {fmt_range(rs[res.index(True)])}"
-            elif res and all(x is False for x in res):
-                kind, said = "outside-range", f"{name} {raw} is outside {product} " + ", ".join(fmt_range(r) for r in rs[:4])
-            else:
-                kind, said = "undetermined", f"{name} {raw}: no Chrome version range could be compared"
-            others = [s for s in imp["installed"] if s not in mine]
+            judged = []
+            for _, raw, image in copies:
+                label = f"{name} {raw}" + (f" (image {image})" if image else "")
+                v = upstream(raw)
+                res = [in_range(v, r) for r in rs] if v else []
+                if any(res):
+                    judged.append(("in-range", f"{label} is inside {product} {fmt_range(rs[res.index(True)])}"))
+                elif res and all(x is False for x in res):
+                    judged.append(("outside-range", f"{label} is outside {product} " + ", ".join(fmt_range(r) for r in rs[:4])))
+                else:
+                    judged.append(("undetermined", f"{label}: no Chrome version range could be compared"))
+            order = ("in-range", "undetermined", "outside-range")
+            judged.sort(key=lambda j: order.index(j[0]))
+            kind, said = judged[0][0], "; ".join(j[1] for j in judged)
+            others = [s for s in imp["installed"] if s not in [c[0] for c in copies]]
             old = before.get("verdict", "undetermined")
             verdict = "in-range" if kind == "in-range" else kind if not others else "undetermined" if kind == "undetermined" and old == "outside-range" else old
             why = said if not others else "; ".join(x for x in ((said, before.get("why", "")) if kind == verdict else (before.get("why", ""), said)) if x)
-            imp["versionCheck"] = {**before, "verdict": verdict, "why": why[:700]}
+            after = {**before, "verdict": verdict, "why": why[:900]}
+            if verdict != old or not others:   # the distribution's basis and reason belong to its own verdict, not to this one
+                after.pop("basis", None)
+                after.pop("reason", None)
+                if verdict == "undetermined":
+                    after["reason"] = "vendor-build"
+            imp["versionCheck"] = after
             append("findings.jsonl", {"event": "impact", "ref": e["cve"], "on": TODAY, "impact": imp})
             for row in rows:
                 if row and row[0] == e["cve"] and row[-2] == "FIXED":
                     if verdict == "outside-range":
                         row[-1] = f"{row[-1]}; {said}"
                     else:
-                        row[-2], row[-1] = "CANDIDATE", why[:700]
+                        row[-2], row[-1] = "RECORDED" if e["cve"] in (recorded or set()) else "CANDIDATE", why[:900]
 
 
 def distribution_verdicts(a, lat: "Lattice", inv: dict, found: list, rows: list) -> None:
@@ -4068,6 +4082,7 @@ SEEN: dict = {}     # what Lattice answered from in this run (graph snapshot, pr
 # Why an undetermined result is undetermined, as one code a person can read: the server's reason code (graph_affects "reason") when the distribution was
 # asked, otherwise what the client knows (the kernel rule, a name match, no version range). Order of the printed breakdown.
 UNDETERMINED_REASONS = {
+    "vendor-build": "a vendor's own build could not be compared",
     "release-not-covered": "the distribution has no record for this release",
     "other-releases-only": "the distribution's data covers other releases only",
     "investigating": "the distribution is still investigating",

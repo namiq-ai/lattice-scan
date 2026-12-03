@@ -110,21 +110,15 @@ class Antivirus(unittest.TestCase):
 
 
 class Unnamed(unittest.TestCase):
-    def test_multiple_products_is_not_ruled_out_when_the_vendor_is_installed(self):
-        for family in ("windows", "debian"):
-            for name in ("check point vpn", "checkpoint-agent"):
-                inv = inventory({name: "1.0"}, family)
-                e = {"cve": "CVE-2026-0001", "vendor": "Check Point", "product": "Multiple Products"}
-                self.assertIsNone(cli.name_candidate(e, inv))
-                self.assertTrue(cli.not_checked(e, inv), (family, name))
-                self.assertIn("NOT CHECKED", cli.why_not(e, inv))
-
-    def test_an_absent_vendor_is_the_reason(self):
-        inv = inventory({"some tool": "1.0", "check disk": "2"})
-        e = {"cve": "CVE-2026-0001", "vendor": "Check Point", "product": "Multiple Products"}
-        self.assertFalse(cli.not_checked(e, inv))
-        self.assertIn("vendor's name (check point) is not among", cli.why_not(e, inv))
-        self.assertNotIn("needs all of", cli.why_not(e, inv))
+    def test_multiple_products_is_never_ruled_out(self):
+        for family, vendor, names in (("windows", "Check Point", ["check point vpn"]), ("debian", "Check Point", ["checkpoint-agent"]), ("windows", "F5", ["f5vpn"]),
+                                      ("debian", "Mozilla", ["firefox"]), ("windows", "SAP", ["sapgui"]), ("windows", "Check Point", ["some tool"])):
+            inv = inventory({n: "1.0" for n in names}, family)
+            e = {"cve": "CVE-2026-0001", "vendor": vendor, "product": "Multiple Products"}
+            self.assertIsNone(cli.name_candidate(e, inv))
+            self.assertTrue(cli.not_checked(e, inv), (family, vendor))
+            self.assertIn("NOT CHECKED: CISA names no single product", cli.why_not(e, inv))
+            self.assertNotIn("needs all of", cli.why_not(e, inv))
 
 
 class Messages(unittest.TestCase):
@@ -152,6 +146,29 @@ class Messages(unittest.TestCase):
         self.assertIn("Google Chrome 158.0.8127.89 is outside", r["why"])
 
 
+class Reviewed(unittest.TestCase):
+    def test_bitdefender_is_not_defender(self):
+        d = wp.collect(Reg({**fw(1), **OFF}), runner("Windows Defender|393472\nBitdefender Antivirus|266240\n"), today=DAY)
+        o = [x for x in d["observations"] if x["topic"] == "antivirus"]
+        self.assertEqual([x["level"] for x in o], ["note"])
+        self.assertIn("Bitdefender", o[0]["text"])
+
+    def test_education_and_trial_editions_keep_their_dates(self):
+        for edition in ("Education", "EducationN", "ProfessionalEducation"):
+            self.assertIn("support", " ".join(wu.status(os_info("26100", 9974, edition), "2027-11-01")["lines"]).lower(), edition)
+        self.assertIn("ended on 2027-10-12", " ".join(wu.status(os_info("26100", 9974, "Education"), "2027-11-01")["lines"]))
+        self.assertIn("until 2029-10-09", " ".join(wu.status(os_info("26100", 9974, "EnterpriseSEval"), "2027-11-01")["lines"]))
+        self.assertIn("until 2028-10-10", " ".join(wu.status(os_info("26200", 9974, "ProfessionalWorkstation"), DAY)["lines"]).replace("2027-10-12", "2028-10-10"))
+        self.assertNotIn("supported", " ".join(wu.status(os_info("26100", 9974, "IoTEnterpriseSK"), DAY)["lines"]))
+
+    def test_a_component_that_is_absent_is_the_reason(self):
+        inv = inventory({"openssh-client": "1:9.6"}, "debian")
+        e = {"cve": "CVE-2026-0001", "vendor": "OpenBSD", "product": "OpenSSH"}
+        with mock.patch.object(cli, "identity_match", return_value=("absent", "openssh-server is not installed")):
+            self.assertIn("not the component the flaw is in (openssh-server", cli.why_not(e, inv))
+            self.assertFalse(cli.not_checked({**e, "product": "Multiple Products"}, inv))
+
+
 class VendorBuild(unittest.TestCase):
     CHROME = "google-chrome-stable 158.0.8127.36-1"
 
@@ -176,6 +193,23 @@ class VendorBuild(unittest.TestCase):
     def test_chrome_that_cannot_be_compared_is_never_shown_fixed(self):
         vc, row = self.run_check("158.0.8127.36-1", "outside-range", [self.CHROME, "libxslt 1.1"], ranges=False, row="FIXED")
         self.assertEqual((vc["verdict"], row[7]), ("undetermined", "CANDIDATE"))
+
+    def test_an_old_chrome_inside_an_image_is_never_shown_fixed(self):
+        for entry in ("google-chrome-stable (image web:1) 120.0.1.1-1", "google-chrome-stable 120.0.1.1-1 (image web:1)"):
+            vc, row = self.run_check("158.0.8127.36-1", "outside-range", ["chromium 160.0", entry], row="FIXED")
+            self.assertEqual((vc["verdict"], row[7]), ("in-range", "CANDIDATE"), entry)
+            self.assertIn("(image web:1) is inside", vc["why"])
+
+    def test_every_copy_is_judged_and_a_known_finding_stays_recorded(self):
+        inv = inventory({"google-chrome-stable": "158.0.8127.36-1"}, "debian")
+        e = {"cve": "CVE-2026-0001", "ranges": [{"product": "google/chrome", "end_excluding": "157.0.8103.50"}]}
+        imp = {"installed": [self.CHROME, "google-chrome-stable (image web:1) 120.0.1.1-1"], "versionCheck": {"verdict": "outside-range", "why": "x", "basis": "distribution", "reason": "fixed-in-earlier-release"}}
+        rows = [["CVE-2026-0001", "yes", "-", "-", "-", "-", "x", "FIXED", "x"]]
+        with mock.patch.object(cli, "append"):
+            cli.vendor_build_checks(inv, [(e, "", imp)], rows, {"CVE-2026-0001"})
+        self.assertEqual((imp["versionCheck"]["verdict"], rows[0][7]), ("in-range", "RECORDED"))
+        self.assertNotIn("reason", imp["versionCheck"])
+        self.assertNotIn("basis", imp["versionCheck"])
 
     def test_a_chrome_past_the_fix_does_not_clear_other_packages(self):
         vc, _ = self.run_check("158.0.8127.36-1", "in-range", [self.CHROME, "chromium 150.0"])

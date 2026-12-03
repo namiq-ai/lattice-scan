@@ -3,8 +3,8 @@
 ## Unreleased
 
 - Windows: the scan and `posture` say when the build is older than a published security update, or the release is no longer supported (judged on the PC from a table shipped with the tool; a build that is not older is never called up to date). `posture` also shows the day of the last cumulative update and the antivirus products Windows Security reports, read with one fixed PowerShell query.
-- Fixed: a CISA "Multiple Products" entry is no longer ruled out for lack of the word "multiple": it is NOT CHECKED when the vendor's software is installed. Critical entries that could not be compared are counted as not checked on every system.
-- Fixed: the version check names every program's result, so one past the fix is not hidden behind one that could not be judged; Google's own Chrome package on Linux is compared with NVD's Chrome range.
+- Fixed: a CISA "Multiple Products" entry names nothing that can be compared: it is NOT CHECKED, no longer ruled out for lack of the word "multiple". Critical entries that could not be compared are counted as not checked on every system.
+- Fixed: the version check names every program's result, so one past the fix is not hidden behind one that could not be judged; Google's own Chrome package on Linux, on the host or in an image, is compared with NVD's Chrome range for a CVE it already matches.
 - Fixed: messages that contradicted themselves ("needs openssh; this machine has openssh"), Linux wording and commands in Windows output, and the Windows SMB 1 note.
 
 - New, first version for Windows: the host scan reads the Windows build, Microsoft Defender, Click-to-Run Office and the installed programs from the registry, and compares them with NVD's ranges. A release no range names is shown as undetermined. Nothing new is sent and nothing is run.
