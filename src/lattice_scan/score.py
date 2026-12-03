@@ -296,14 +296,21 @@ def signals(system: str, post: dict | None) -> tuple[list[dict] | None, list[str
     """(signals a person should look at that no check counts in points, what was not read for them). None: nothing of this kind is built for the system."""
     if not system.startswith("linux"):
         return None, []
-    hard = (post or {}).get("hardening")
+    post = post or {}
+    found = [{"code": o["code"], "text": o["text"], "next": o.get("next", "")} for o in post.get("observations") or [] if o.get("code") in ("ssh.empty-passwords", "secret.local")]
+    missed: list[str] = []
+    hard = post.get("hardening")
     if not hard or "signals" not in hard:
-        return [], ["running programs and persistence points"]
-    found = list(hard["signals"])
-    found += [{"code": o["code"], "text": o["text"], "next": o.get("next", "")} for o in post.get("observations") or [] if o.get("code") in ("ssh.empty-passwords", "secret.local")]
-    missed = list(hard.get("signalsNotRead") or [])
+        missed.append("running programs and persistence points")
+    else:
+        found = list(hard["signals"]) + found
+        missed += hard.get("signalsNotRead") or []
+    if "ssh" not in post or post["ssh"].get("unread") or post["ssh"].get("error"):
+        missed.append("some SSH settings")
     if "localSecrets" not in post:
         missed.append("secret-looking values in command lines and shell history")
+    else:
+        missed.append("secret-looking values in command lines and history files this account cannot open, or past the first 4 MB of a history file")
     return found, missed
 
 

@@ -348,8 +348,8 @@ Every pinned version declared lies outside every usable range. This does not clo
 .B not\-read
 An id that matches a dependency by name was not read from Lattice (the read limit, or a stop). It is neither safe nor affected.
 .SH WHERE AN OPTION GOES
-An option may be written before or after its command. One that the command does not use ends the run with exit 2 and a message that says where it belongs;
-none is dropped. Every command takes \fB\-\-debug\fR, \fB\-\-keep\fR, \fB\-\-progress\fR and \fB\-\-quiet\fR.
+An option of the run without a command may be written before or after a command that uses it; a command's own options go after it. An option that does not apply,
+or is written where it cannot be read, ends the run with exit 2 and a message that says where it belongs; none is dropped. Every command takes \fB\-\-debug\fR, \fB\-\-keep\fR, \fB\-\-progress\fR and \fB\-\-quiet\fR.
 .SH SCORE
 \fBlattice\-scan score\fR runs the recent scan and posture and gives one score out of 100 with the actions that raise it: updates and support 30, known exploited flaws 25,
 platform protection 15, exposure 15, hardening 15. A check that could not be read earns nothing. Where checks are not built for the system, the score is partial and has no label.

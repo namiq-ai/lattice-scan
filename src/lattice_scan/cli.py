@@ -4537,6 +4537,8 @@ def cmd_score(a, scan_args) -> int:
         print(f"[score] posture could not be read ({type(err).__name__}): its points are not earned", file=sys.stderr)
         more = ([score.check(area, area, points, "unknown", f"{title.lower()}: posture could not be read", "Run `posture` and look at the error")
                  for area, title, points in score.AREAS if area != "exploited"], [])
+    global REPORT_AS
+    REPORT_AS = 0 if finished else 3      # what the run report says: the scan's end, never whether the score was under --min-score
     result = score.with_review(score.total(checks + more[0], caps + more[1]), *score.signals(sys.platform, post))
     status = 3 if not finished else 1 if a.min_score is not None and result["score"] < a.min_score else 0
     document = json.dumps({"schema": "lattice-scan-score/1", "tool": f"lattice-scan {__version__}", "on": TODAY, "scanExitCode": rc,
@@ -4945,14 +4947,14 @@ def stats() -> dict:
 
 def unusable(a) -> str:
     """An option the parser accepts but this run would not act on. Said, never ignored."""
-    given = lambda *names: [f"--{n.replace('_', '-')}" for n in names if getattr(a, n, None) not in (None, False)]      # noqa: E731
+    given = lambda *names: [f"--{n.replace('_', '-')}" for n in names if getattr(a, n, None) is not None and getattr(a, n) is not False]      # noqa: E731
     if a.c is None and not (a.discover and getattr(a, "all_index", False)):
         for flag, value in (("--quick", a.quick), ("--also", a.also), ("--max-items", a.max_items)):
             if value:
                 return f"{flag} applies to the older-software check: lattice-scan --discover --all {flag}"
     if a.c == "score":
         if a.accept:
-            extra = given("deep", "max_read", "min_score", "json", "details", "python", "node", "python_path", "refresh", "again")
+            extra = given("deep", "max_read", "min_score", "json", "details", "python", "node", "python_path", "refresh", "again") + (["--format"] if a.format != "console" else [])
             if extra:
                 return f"{', '.join(extra)} has no effect with --accept, which runs no scan."
         elif getattr(a, "yes", False):
@@ -4960,7 +4962,7 @@ def unusable(a) -> str:
         if a.min_score is not None and not 0 <= a.min_score <= 100:
             return "--min-score takes a number from 0 to 100."
     if a.c == "inventory" and not a.share:
-        extra = given("deep", "python", "node", "python_path", "refresh", "list")
+        extra = given("deep", "python", "node", "python_path", "refresh")
         if extra:
             return f"{', '.join(extra)} applies to `inventory --share`."
     return ""
@@ -4979,7 +4981,8 @@ Commands (`lattice-scan <command> --help` lists the options of one):
   work with findings    list, impact, resolve, add, stats, report
   records and key       inventory, log, consent, get-key
 
-An option may be written before or after its command. One that the command does not use stops the run and says where it belongs.
+An option listed below may be written before or after a command that uses it; a command's own options go after it. An option that does not apply
+stops the run and says where it belongs.
 The options below are for a run without a command; most commands take some of them too."""
 
 
@@ -5169,8 +5172,13 @@ def _main() -> int:
             setattr(scan, key, getattr(a, key, getattr(scan, key, None)))
         return cmd_score(a, scan)
     if a.c == "enrich":
-        if a.cve_file:
-            a.file = (a.file or []) + [a.cve_file]
+        if a.cve_file:      # one or several ids per line, # comments, as for `project`
+            try:
+                lines = Path(a.cve_file).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as err:
+                print(f"cannot read {a.cve_file}: {err}", file=sys.stderr)
+                return 2
+            a.cve = (a.cve or []) + [" ".join(line.split("#")[0] for line in lines)]
         return structured(a, cmd_enrich)
     if a.c == "get-key": return cmd_get_key(a)
     if a.c == "report": return cmd_report(a)
@@ -5197,6 +5205,7 @@ def _main() -> int:
 
 
 RUN_COMMAND = "scan"
+REPORT_AS: int | None = None     # set where the exit code says more than the run report may
 
 
 def main() -> int:
@@ -5205,7 +5214,8 @@ def main() -> int:
         for stream in (sys.stdout, sys.stderr):   # an old console code page must not end a scan on a character it cannot print
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(errors="replace")
-    rc = 2
+    global REPORT_AS
+    rc, REPORT_AS = 2, None
     try:
         rc = _main()
         return rc
@@ -5214,7 +5224,7 @@ def main() -> int:
         raise
     finally:
         if LOOKUPS > 0 or SAVED_USED:
-            report_run(RUN_COMMAND, rc)
+            report_run(RUN_COMMAND, rc if REPORT_AS is None else REPORT_AS)
 
 
 if __name__ == "__main__":

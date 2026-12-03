@@ -610,7 +610,7 @@ def review_signals(h: Host, owners: Owners, procs: dict, pe: dict) -> tuple[list
     machine_signals(procs, pe, add)
     missed = list(pe.get("notRead") or [])
     if not owners.manager:
-        missed.append("which setuid files belong to no package (no package database)")
+        missed.append("which setuid files and running programs belong to no package (no package database)")
     if not procs.get("readable"):
         missed.append("running programs")
     elif procs.get("unreadable"):

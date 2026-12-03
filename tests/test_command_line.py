@@ -74,6 +74,25 @@ class EveryPair(unittest.TestCase):
         for argv in (["--discover", "--all", "--quick"], ["score", "--accept", "startup", "--yes"], ["inventory", "--share", "--deep"], ["score", "--min-score", "0"]):
             self.assertEqual(cli.unusable(parse(argv)[0]), "", argv)
 
+    def test_no_unusual_spelling_loses_an_option(self):
+        for argv in (["--json", "--fail-on=candidate", "project"], ["--cve-file", "--fail-on=candidate", "project"], ["--fail-on", "candidate", "--", "project"],
+                     ["--quiet=x", "--fail-on", "candidate", "project"], ["--zzz", "project"]):
+            self.assertIsNone(parse(argv)[0], argv)
+        for argv in (["-qq", "--fail-on", "candidate", "project"], ["--fail-on", "candidate", "-qq", "project"]):
+            self.assertEqual(parse(argv)[0].fail_on, "candidate", argv)
+
+    def test_shortened_options_of_a_command_mean_what_they_meant(self):
+        for argv, key, want in ((["posture", "--de"], "posture_deep", True), (["score", "--de"], "details", True), (["score", "--no"], "no_distro", True),
+                                (["recent", "--a"], "period", "all"), (["recent", "--no"], "no_critical", True), (["project", "--ke", "k"], "kev_catalogue", "k"),
+                                (["enrich", "--cv=x"], "cve", ["x"]), (["inventory", "--no"], "no_feed", True)):
+            a, said = parse(argv)
+            self.assertIsNotNone(a, (argv, said))
+            self.assertEqual(getattr(a, key), want, argv)
+
+    def test_accept_refuses_what_it_would_not_do(self):
+        for argv in (["score", "--accept", "startup", "--format", "json"], ["score", "--accept", "startup", "--min-score", "0"]):
+            self.assertTrue(cli.unusable(parse(argv)[0]), argv)
+
     def test_help_starts_with_what_to_type(self):
         text = cli.build_parser()[0].format_help()
         self.assertLess(text.index("lattice-scan score"), text.index("options:"))
@@ -112,6 +131,25 @@ class Score(unittest.TestCase):
         self.assertEqual(self.main("score", "--min-score", "0")[0], 0)
         self.assertEqual(self.main("score", "--min-score", "100", rc=3)[0], 3)
 
+    def test_the_run_report_never_says_whether_the_score_was_under_the_threshold(self):
+        said = []
+
+        def recent(a):
+            cli.RESULT["RESULT BY CVE"], cli.LOOKUPS = [], 1
+            return 0
+        before = cli.LOOKUPS
+        try:
+            for argv in (["score"], ["score", "--min-score", "100"]):
+                sys.argv = ["lattice-scan", *argv]
+                with mock.patch.object(cli, "cmd_recent", recent), mock.patch.object(cli, "score_reread", return_value={}), mock.patch.object(cli, "score_stale", return_value=""), \
+                     mock.patch.object(posture, "collect", return_value={}), mock.patch.object(posture, "render", return_value=""), mock.patch.object(cli, "linux_restart", return_value=(False, True)), \
+                     mock.patch.object(sys, "platform", "linux"), mock.patch.object(cli, "report_run", lambda c, rc: said.append(rc)), \
+                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    cli.main()
+        finally:
+            cli.LOOKUPS = before
+        self.assertEqual(said, [0, 0])
+
     def test_json_file_is_written_beside_the_console_report(self):
         path = Path(tmpfold.mkdtemp()) / "r.json"
         _, out, _, _ = self.main("score", "--json", str(path))
@@ -135,6 +173,12 @@ class Signals(unittest.TestCase):
         self.assertTrue(missed)
         text = score.render(score.with_review(score.total(*score.linux({}, None)), found, missed))
         self.assertIn("not read for this list", text)
+
+    def test_what_was_found_stays_when_another_part_failed(self):
+        found, missed = score.signals("linux", {"observations": [{"code": "secret.local", "text": "t"}], "localSecrets": [], "ssh": {"unread": ["/etc/ssh/sshd_config"]}})
+        self.assertEqual([f["code"] for f in found], ["secret.local"])
+        self.assertIn("some SSH settings", missed)
+        self.assertIn("running programs and persistence points", missed)
 
     def test_other_systems_show_no_list_rather_than_an_empty_one(self):
         r = score.with_review(score.total(*score.windows({})), *score.signals("win32", {}))

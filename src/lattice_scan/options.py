@@ -14,7 +14,7 @@ ALSO = {
     "score": ("--deep", "--python", "--node", "--python-path", "--refresh", "--again", "--max-read", "--json"),
     "project": ("--again", "--refresh", "--no-distro", "--no-wait"),
     "enrich": ("--cve-file", "--again", "--refresh", "--no-distro"),
-    "inventory": ("--deep", "--python", "--node", "--python-path", "--refresh", "--list"),
+    "inventory": ("--deep", "--python", "--node", "--python-path", "--refresh"),
 }
 WITHOUT_COMMAND = "the scan without a command"
 HINTS = {"--posture": "`lattice-scan score` already runs the scan and posture together.",
@@ -26,6 +26,7 @@ HINTS = {"--posture": "`lattice-scan score` already runs the scan and posture to
 def share(top: argparse.ArgumentParser, commands: dict[str, argparse.ArgumentParser]) -> None:
     """Give each command the shared options it uses. A copy keeps no default, so the top-level default stays in place until the person writes the option."""
     for name, parser in commands.items():
+        parser.own_options = tuple(parser._option_string_actions)      # what a shortened option meant before the shared ones were added
         for option in EVERYWHERE + ALSO.get(name, ()):
             if option in parser._option_string_actions:
                 continue
@@ -33,6 +34,8 @@ def share(top: argparse.ArgumentParser, commands: dict[str, argparse.ArgumentPar
             action.default = argparse.SUPPRESS
             if option == "--discover":
                 action.help = argparse.SUPPRESS      # `recent` is that scan already
+            elif option == "--refresh" and name in ("score", "project", "enrich"):
+                action.help = "read again: use no saved image reading and no saved Lattice answer"
             elif action.help and action.help.startswith("with --discover: "):
                 action.help = action.help[len("with --discover: "):]
             parser._add_action(action)
@@ -44,6 +47,9 @@ def _name(token: str, parser: argparse.ArgumentParser) -> str | None:
     if name in parser._option_string_actions:
         return name
     if name.startswith("--") and len(name) > 2:
+        own = [n for n in getattr(parser, "own_options", ()) if n.startswith(name)]
+        if len(own) == 1:
+            return own[0]
         found = {a for n, a in parser._option_string_actions.items() if n.startswith(name)}
         if len(found) == 1:
             action = found.pop()
@@ -66,47 +72,79 @@ def _refuse(top, commands, option: str, command: str | None) -> None:
     top.exit(2, f"lattice-scan: {said}\n")
 
 
+def _short_flags(argv: list[str]) -> list[str]:
+    """-qq and the like written out one by one, where every letter is a flag that takes nothing."""
+    out: list[str] = []
+    for n, token in enumerate(argv):
+        if token == "--":
+            return out + argv[n:]
+        out += [f"-{c}" for c in token[1:]] if len(token) > 2 and token[0] == "-" and set(token[1:]) <= {"q", "h"} else [token]
+    return out
+
+
+def _is_value(token: str) -> bool:
+    """What argparse would take as the value of the option before it: not another option."""
+    return token == "-" or not token.startswith("-") or token[1:].replace(".", "", 1).isdigit()
+
+
 def arrange(argv: list[str], top: argparse.ArgumentParser, commands: dict[str, argparse.ArgumentParser]) -> list[str]:
     """argv with the options written before the command moved behind it. Exits 2 for an option the command (or the run without one) does not take.
-    Anything this cannot read is returned as it was, for argparse to explain."""
+    A line that cannot be read is returned for argparse to explain only when argparse is sure to refuse it, or no command follows an option."""
+    argv = _short_flags(argv)
     before: list[tuple[str, list[str]]] = []
     i, command = 0, None
     while i < len(argv):
         token = argv[i]
         if token == "--":
+            if before and any(t in commands for t in argv[i + 1:]):
+                top.exit(2, "lattice-scan: remove the `--` before the command: the options in front of it would be lost.\n")
             return argv
         if not token.startswith("-"):
             if token not in commands:
-                return argv
+                return argv                                   # not a command: argparse refuses the line
             command = token
             break
         name = _name(token, top)
         if name is None:
             option = token.split("=", 1)[0]
+            later = next((t for t in argv[i + 1:] if t in commands), None)
             if any(option in p._option_string_actions for p in commands.values()) or option in HINTS:
-                later = next((t for t in argv[i + 1:] if t in commands), None)
                 if later is None or option not in commands[later]._option_string_actions:
                     _refuse(top, commands, option, later)
                 top.exit(2, f"lattice-scan: write {option} after `{later}`.\n")
+            if later is not None:
+                top.exit(2, f"lattice-scan: {option} was not understood before `{later}`: write it in full, or after the command.\n")
             return argv
         action = top._option_string_actions[name]
-        size = 1 if action.nargs == 0 or "=" in token else 2
-        if size == 2 and i + 1 >= len(argv):
-            return argv
-        value = [token.split("=", 1)[1]] if "=" in token else argv[i + 1:i + size]
-        before.append((name, [name] if action.nargs == 0 else [f"{name}={value[0]}"] if name.startswith("--") else [name, *value]))
+        if action.nargs == 0:
+            if "=" in token:
+                return argv                                   # a flag given a value: argparse refuses it
+            before.append((name, [name]))
+            i += 1
+            continue
+        if "=" in token:
+            value, size = token.split("=", 1)[1], 1
+        elif i + 1 < len(argv) and _is_value(argv[i + 1]):
+            value, size = argv[i + 1], 2
+        else:
+            return argv                                       # the value is missing: argparse refuses it
+        before.append((name, [f"{name}={value}"] if name.startswith("--") else [name, value]))
         i += size
     if command is None:
         return argv
     parser = commands[command]
     rest = argv[i + 1:]
-    for token in rest:
+    for n, token in enumerate(rest):
         if token == "--":
             break
-        if token.startswith("-") and len(token) > 1 and _name(token, parser) is None:
-            option = token.split("=", 1)[0]
-            if option in top._option_string_actions or option in HINTS or any(option in p._option_string_actions for p in commands.values()):
-                _refuse(top, commands, option, command)
+        if token.startswith("-") and len(token) > 1:
+            full = _name(token, parser)
+            if full is None:
+                option = token.split("=", 1)[0]
+                if option in top._option_string_actions or option in HINTS or any(option in p._option_string_actions for p in commands.values()):
+                    _refuse(top, commands, option, command)
+            elif token.startswith("--"):
+                rest[n] = full + token[len(token.split("=", 1)[0]):]
     asked = [t for n, t in enumerate(rest) if t == "score" and not (n and rest[n - 1].startswith("-") and "=" not in rest[n - 1]
                                                                    and getattr(parser._option_string_actions.get(_name(rest[n - 1], parser) or ""), "nargs", 0) != 0)]
     if asked and command in ("posture", "recent"):
