@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1 — 2026-12-03
+
+- Fixed: options written before a command were silently dropped for `project`, `posture` and `score`. `lattice-scan --fail-on candidate project` never failed, `--cve` and `--json` were lost. An option now works before or after its command, or the run exits 2 and says where it belongs. A script that relied on an ignored option will now stop with that message.
+- `score` takes `--deep`, `--max-read`, `--python`, `--python-path`, `--node`, `--again`, `--refresh`, `--json` and the new `--min-score N`. `--deep` also runs the deep posture on Linux.
+- `score` lists signals to review that count in no points (Linux), and gives no good or bad label while there is one.
+- `--help` starts with examples and groups the commands; a plain `lattice-scan` ends by pointing to `score`.
+
 ## 1.2.0 — 2026-12-03
 
 - `score` reads the findings already open in your records again, within the run's read cap, so it judges what is installed now. A new reading clears a finding only when it covers everything the finding was ever recorded with.

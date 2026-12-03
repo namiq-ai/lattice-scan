@@ -539,6 +539,11 @@ def persistence(h: Host, owners: Owners) -> dict:
             if owners.manager and not owners.owner(path):
                 suid.append(path)
     out["suidNoPackage"] = suid[:40]
+    missed = ["the search for setuid files"] if rc == -1 else []
+    for path, what in (("/etc/ld.so.preload", "/etc/ld.so.preload"), ("/etc/passwd", "the account list")):
+        if (os.path.lexists(h.p(path)) or path == "/etc/passwd") and not os.access(h.p(path), os.R_OK):
+            missed.append(what)
+    out["notRead"] = missed
     return out
 
 
@@ -561,6 +566,58 @@ NEXT_STEP = {
     "persist.cron-unowned": "Read each file and confirm you or your software created it.",
     "secret.local": "If it is real, replace the secret first, then remove it from the file.",
 }
+
+
+def machine_signals(pr: dict | None, pe: dict | None, add) -> None:
+    """What the running programs and the persistence points show; `add(level, topic, text, code)` records one signal."""
+    if pr:
+        stale = [g for g in pr["flagged"] if g["kind"] == "stale"]
+        if stale:
+            names = sorted({g["name"] for g in stale})
+            pk = sorted({re.search(r"\((.+?)\)", g["reasons"][0]).group(1) for g in stale if re.search(r"\((.+?)\)", g["reasons"][0])})
+            add("note", "restart", f"{len(stale)} running program(s) were replaced by a package update after they started and still run the old version: {', '.join(names[:8])}{' ...' if len(names) > 8 else ''} "
+                f"(packages: {', '.join(pk[:6])}{' ...' if len(pk) > 6 else ''}). A restart or reboot loads the new version; until then a fix in the update does not protect them.", "process.stale-binary")
+        for g in pr["flagged"]:
+            if g["kind"] == "stale":
+                continue
+            pids = ",".join(str(x) for x in g["pids"][:4]) + (" ..." if len(g["pids"]) > 4 else "")
+            many = f", {len(g['pids'])} processes" if len(g["pids"]) > 1 else ""
+            where = f"{g['name']} ({g['exe']}, pid {pids}{many})"
+            out = f" Outbound: {', '.join(addr_port(o) for o in g['outbound'][:2])}." if g["outbound"] else ""
+            add("attention" if g["kind"] == "attention" else "note", "process", f"{where}: {'; '.join(g['reasons'])}.{out}", "process.unowned")
+    if pe:
+        if pe["ldPreload"]:
+            add("attention", "persistence", f"/etc/ld.so.preload lists {len(pe['ldPreload'])} library(ies): {', '.join(pe['ldPreload'][:3])}. It loads into every program; some security tools do this, most hosts have none.", "persist.ld-preload")
+        if pe["extraUid0Users"]:
+            add("attention", "persistence", f"account(s) other than root with user id 0: {', '.join(pe['extraUid0Users'])}.", "persist.extra-uid0")
+        if pe["suidNoPackage"]:
+            add("note", "persistence", f"{len(pe['suidNoPackage'])} setuid file(s) that no package owns, for example {pe['suidNoPackage'][0]}.", "persist.suid-unowned")
+        if pe["cronFilesNoPackage"]:
+            add("note", "persistence", f"{len(pe['cronFilesNoPackage'])} scheduled-job file(s) that no package owns: {', '.join(pe['cronFilesNoPackage'][:4])}.", "persist.cron-unowned")
+
+
+# the signals the score does not count in points but must not leave out
+SCORE_SHOWS = ("persist.ld-preload", "persist.extra-uid0", "persist.suid-unowned", "process.unowned")
+
+
+def review_signals(h: Host, owners: Owners, procs: dict, pe: dict) -> tuple[list[dict], list[str]]:
+    """(signals for a person that no score check counts, what was not read for them). Unread is named: an empty list alone is not an all-clear."""
+    found: list[dict] = []
+
+    def add(level: str, topic: str, text: str, code: str = "", nxt: str = "") -> None:
+        if code in SCORE_SHOWS and (level == "attention" or code == "persist.suid-unowned"):
+            found.append({"code": code, "text": text, "next": nxt or NEXT_STEP.get(code, "")})
+    machine_signals(procs, pe, add)
+    missed = list(pe.get("notRead") or [])
+    if not owners.manager:
+        missed.append("which setuid files belong to no package (no package database)")
+    if not procs.get("readable"):
+        missed.append("running programs")
+    elif procs.get("unreadable"):
+        missed.append(f"{procs['unreadable']} running program(s) this account cannot read")
+    if not h.is_root:
+        missed.append("folders this account cannot open, in the search for setuid files")
+    return found, missed
 
 
 def observe(d: dict) -> list[dict]:
@@ -626,32 +683,7 @@ def observe(d: dict) -> list[dict]:
     for u in d["services"].get("units", []):
         if d.get("packageManager") != "none found" and not u["package"] and u["program"] and not u["program"].startswith(("/snap/", "/opt/")) and u["unitIsLocal"]:
             add("note", "services", f"service {u['unit']} was added locally and its program {u['program']} belongs to no package. Usual for software you installed yourself; confirm you did.", "service.local-unowned")
-    pr = d.get("processes")
-    if pr:
-        stale = [g for g in pr["flagged"] if g["kind"] == "stale"]
-        if stale:
-            names = sorted({g["name"] for g in stale})
-            pk = sorted({re.search(r"\((.+?)\)", g["reasons"][0]).group(1) for g in stale if re.search(r"\((.+?)\)", g["reasons"][0])})
-            add("note", "restart", f"{len(stale)} running program(s) were replaced by a package update after they started and still run the old version: {', '.join(names[:8])}{' ...' if len(names) > 8 else ''} "
-                f"(packages: {', '.join(pk[:6])}{' ...' if len(pk) > 6 else ''}). A restart or reboot loads the new version; until then a fix in the update does not protect them.", "process.stale-binary")
-        for g in pr["flagged"]:
-            if g["kind"] == "stale":
-                continue
-            pids = ",".join(str(x) for x in g["pids"][:4]) + (" ..." if len(g["pids"]) > 4 else "")
-            many = f", {len(g['pids'])} processes" if len(g["pids"]) > 1 else ""
-            where = f"{g['name']} ({g['exe']}, pid {pids}{many})"
-            out = f" Outbound: {', '.join(addr_port(o) for o in g['outbound'][:2])}." if g["outbound"] else ""
-            add("attention" if g["kind"] == "attention" else "note", "process", f"{where}: {'; '.join(g['reasons'])}.{out}", "process.unowned")
-    pe = d.get("persistence")
-    if pe:
-        if pe["ldPreload"]:
-            add("attention", "persistence", f"/etc/ld.so.preload lists {len(pe['ldPreload'])} library(ies): {', '.join(pe['ldPreload'][:3])}. It loads into every program; some security tools do this, most hosts have none.", "persist.ld-preload")
-        if pe["extraUid0Users"]:
-            add("attention", "persistence", f"account(s) other than root with user id 0: {', '.join(pe['extraUid0Users'])}.", "persist.extra-uid0")
-        if pe["suidNoPackage"]:
-            add("note", "persistence", f"{len(pe['suidNoPackage'])} setuid file(s) that no package owns, for example {pe['suidNoPackage'][0]}.", "persist.suid-unowned")
-        if pe["cronFilesNoPackage"]:
-            add("note", "persistence", f"{len(pe['cronFilesNoPackage'])} scheduled-job file(s) that no package owns: {', '.join(pe['cronFilesNoPackage'][:4])}.", "persist.cron-unowned")
+    machine_signals(d.get("processes"), d.get("persistence"), add)
     return obs
 
 
@@ -660,7 +692,9 @@ def linux_hardening(h: Host, d: dict, owners: Owners, images: dict[str, str]) ->
     from . import hardening
     procs = d.get("processes") or processes(h, owners, images)
     flagged = [r for r in procs.get("flagged") or [] if not r.get("package") and not r.get("where")]
-    cron = (d.get("persistence") or persistence(h, owners)).get("cronFilesNoPackage") if owners.manager else None
+    pe = d.get("persistence") or persistence(h, owners)
+    cron = pe.get("cronFilesNoPackage") if owners.manager else None
+    signals, signals_missed = review_signals(h, owners, procs, pe)
     home = ""
     for line in h.read("/etc/passwd").splitlines():
         f = line.split(":")
@@ -674,7 +708,7 @@ def linux_hardening(h: Host, d: dict, owners: Owners, images: dict[str, str]) ->
             home = ""
     rc, text = h.run(["sh", "-c", "crontab -l 2>&1"])
     seen_all = bool(procs.get("readable")) and (h.is_root or h.p("/proc/1").exists())   # with nothing readable, or other users' processes hidden, "all belong" is not known
-    return {"dockerAccess": hardening.docker_access(h.run(["id", "-nG"]), h.is_root),
+    return {"signals": signals, "signalsNotRead": signals_missed, "dockerAccess": hardening.docker_access(h.run(["id", "-nG"]), h.is_root),
             "unowned": sorted({str(r.get("exe") or r.get("name")) for r in flagged}) if owners.manager and (flagged or seen_all) else None,
             "processesUnread": procs.get("unreadable", 0),
             "startup": hardening.linux_startup(str(h.base), home, cron, (rc, text))}

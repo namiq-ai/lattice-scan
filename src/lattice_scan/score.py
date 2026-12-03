@@ -292,9 +292,30 @@ def total(checks: list[dict], caps: list[tuple[int, str]]) -> dict:
             "areas": areas, "checks": checks, "actions": [actions[i] for i in order]}
 
 
+def signals(system: str, post: dict | None) -> tuple[list[dict] | None, list[str]]:
+    """(signals a person should look at that no check counts in points, what was not read for them). None: nothing of this kind is built for the system."""
+    if not system.startswith("linux"):
+        return None, []
+    hard = (post or {}).get("hardening")
+    if not hard or "signals" not in hard:
+        return [], ["running programs and persistence points"]
+    found = list(hard["signals"])
+    found += [{"code": o["code"], "text": o["text"], "next": o.get("next", "")} for o in post.get("observations") or [] if o.get("code") in ("ssh.empty-passwords", "secret.local")]
+    missed = list(hard.get("signalsNotRead") or [])
+    if "localSecrets" not in post:
+        missed.append("secret-looking values in command lines and shell history")
+    return found, missed
+
+
+def with_review(result: dict, found: list[dict] | None, missed: list[str]) -> dict:
+    """The signals travel with the score. They change no points; a score with something to look at is given no good or bad label."""
+    return {**result, "label": "" if found else result["label"], "review": found, "reviewNotRead": missed}
+
+
 def render(r: dict) -> str:
     if r["complete"]:
-        head = f"LATTICE SCORE  {r['score']} of 100" + (f": {r['label']}" if r["label"] else ". No label: what could not be read would change it.")
+        why = "there are signals to review below" if r.get("review") else "what could not be read would change it"
+        head = f"LATTICE SCORE  {r['score']} of 100" + (f": {r['label']}" if r["label"] else f". No label: {why}.")
     else:
         head = f"PARTIAL SCORE  {r['score']} of {r['checkable']} checkable points (the full model has 100; {100 - r['checkable']} are not built for this system). No good or bad label."
     L = [head]
@@ -311,6 +332,16 @@ def render(r: dict) -> str:
     skipped = [c["why"].split(": not built")[0] for c in r["checks"] if c["state"] == "unbuilt"]
     if skipped:
         L.append("  not built for this system yet: " + "; ".join(skipped))
+    if r.get("review") is not None:
+        L += ["", "SIGNALS TO REVIEW  (not counted in points; each can be harmless)"]
+        for s in r["review"]:
+            L.append(f"  - {s['text']}")
+            if s.get("next"):
+                L.append(f"      next: {s['next']}")
+        if not r["review"]:
+            L.append("  none seen in what was read")
+        if r.get("reviewNotRead"):
+            L.append("  not read for this list: " + "; ".join(r["reviewNotRead"]))
     L += ["", "WHAT TO DO, in order"]
     L += [f"  {i}. (+{a['gain']}{', once confirmed' if a['unchecked'] else ''}) {a['action']}\n       because: {a['why']}" for i, a in enumerate(r["actions"], 1)] or ["  nothing among the checks made"]
     L += ["", NOT_PROOF]

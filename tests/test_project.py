@@ -367,6 +367,11 @@ class ProjectCommand(unittest.TestCase):
         self.assertIn("requirements.txt:2", out)
         self.assertIn("what is deployed may differ", " ".join(out.split()))
 
+    def test_fail_on_written_before_the_command_still_fails_the_run(self):
+        write(self.root, "requirements.txt", "examplelib==2.14.0\n")
+        rc, _, _ = self.run_cli("--fail-on", "candidate", "--cve", "CVE-2099-0001", "project", str(self.root))
+        self.assertEqual(rc, 1)
+
     def test_pinned_version_above_the_range_is_outside(self):
         write(self.root, "requirements.txt", "examplelib==2.17.1\n")
         _, out, _ = self.run_cli("project", str(self.root), "--cve", "CVE-2099-0001")
