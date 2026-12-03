@@ -14,9 +14,10 @@ from pathlib import Path
 ACCEPTED = "accepted.json"
 WINDOWS_OWN = ("system", "svchost.exe", "lsass.exe", "wininit.exe", "services.exe", "spoolsv.exe")
 VPN_PROGRAMS = ("tailscaled", "zerotier", "openvpn", "wireguard", "nordvpn", "expressvpn", "protonvpn", "softether")
-RUN_KEYS = (("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"), ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"),
-            ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"), ("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
-            ("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"))
+_CURRENT = r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+_WOW = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion"
+RUN_KEYS = tuple((hive, base + "\\" + key, label) for hive, base, label in (("HKLM", _CURRENT, "HKLM"), ("HKLM", _WOW, "HKLM 32-bit"), ("HKCU", _CURRENT, "HKCU"))
+                 for key in ("Run", "RunOnce", r"Policies\Explorer\Run"))
 
 
 def digest(text: str) -> str:
@@ -58,23 +59,26 @@ def reviewed(items: list[str] | None, kept: set[str] | None) -> tuple[bool | Non
 
 # ---------------------------------------------------------------- Windows
 
-def windows_startup(reg, folders: list[str] | None = None) -> list[str] | None:
-    """Run keys and Startup folders. Each item carries a digest of its command, so a changed command is a new item."""
+def windows_startup(reg, folders: list[tuple[str, str]] | None = None) -> list[str] | None:
+    """Run keys and Startup folders (scheduled tasks are not read). Each item carries a digest of its command or file, so a changed one is a new item."""
     out: list[str] = []
-    for hive, path in RUN_KEYS:
+    for hive, path, label in RUN_KEYS:
         values = reg.values(hive, path)
         if values is None:
             return None
-        out += [f"{hive} {path.rsplit(chr(92), 1)[-1]}: {name} [{digest(str(value))}]" for name, value in values]
+        out += [f"{label} {path.rsplit(chr(92), 1)[-1]}: {name} [{digest(str(value))}]" for name, value in values]
     if folders is None:
-        folders = [os.path.join(os.environ[v], r"Microsoft\Windows\Start Menu\Programs\StartUp") for v in ("APPDATA", "ProgramData") if os.environ.get(v)]
-    for folder in folders:
+        folders = [(label, os.path.join(os.environ[v], r"Microsoft\Windows\Start Menu\Programs\StartUp")) for v, label in (("APPDATA", "this user"), ("ProgramData", "all users"))
+                   if os.environ.get(v)]
+    for label, folder in folders:
         try:
-            out += [f"Startup folder: {n}" for n in os.listdir(folder) if n.lower() != "desktop.ini"]
+            for n in os.listdir(folder):
+                if n.lower() != "desktop.ini":
+                    out.append(f"Startup folder ({label}): {n} [{hashlib.sha256(Path(folder, n).read_bytes()).hexdigest()[:12]}]")
         except FileNotFoundError:
             continue
         except OSError:
-            return None
+            return None      # a folder or file that cannot be read cannot be reviewed
     return sorted(out)
 
 
@@ -100,44 +104,65 @@ def windows_listeners(ports: list[dict], read: bool) -> list[str] | None:
 
 # ---------------------------------------------------------------- Linux and macOS
 
-def _files(folder: Path, pattern: str) -> list[Path] | None:
+PACKAGED_UNITS = ("/usr/lib/systemd/", "/lib/systemd/", "/snap/")
+
+
+def _found(root: Path, folder: str, pattern: str, shown: str) -> list[str] | None:
+    """One item per file or link in a folder, each with a digest of what it holds. [] when the folder is not there; None when anything in it cannot be read."""
+    where = root / folder.lstrip("/")
     try:
-        if not folder.exists():
-            return []
-        os.listdir(folder)
+        os.stat(where)
+        names = os.listdir(where)
+    except FileNotFoundError:
+        return []
     except OSError:
         return None
-    return sorted(p for p in folder.glob(pattern) if not p.is_symlink() and p.is_file())
-
-
-def _described(p: Path, shown: str) -> str:
-    try:
-        return f"{shown} [{digest(p.read_text(errors='replace'))}]"
-    except OSError:
-        return f"{shown} [unreadable]"
+    del names
+    out = []
+    for p in sorted(where.glob(pattern)):
+        name, target = f"{shown}/{p.relative_to(where)}", ""
+        try:
+            if p.is_symlink():
+                target = os.readlink(p)
+                if target == "/dev/null" or target.startswith(PACKAGED_UNITS):
+                    continue      # a masked unit, or an alias of a unit a package ships
+                real = root / target.lstrip("/") if os.path.isabs(target) else p.parent / target
+                data = real.read_bytes()
+            elif p.is_file():
+                data = p.read_bytes()
+            else:
+                continue
+        except OSError:
+            return None      # it cannot be reviewed, and a change in it could not be seen
+        out.append(f"{name}{' -> ' + target if target else ''} [{hashlib.sha256(data).hexdigest()[:12]}]")
+    return out
 
 
 def linux_startup(base: str, home: str, unowned_cron: list[str] | None, crontab: tuple[int, str]) -> list[str] | None:
-    """What starts by itself and was put there on this machine: local service units, cron files no package owns, this account's autostart entries, units and crontab."""
+    """What starts by itself and was set up on this machine: local units, their drop-ins, sockets and paths, /etc/crontab, cron files no package owns, and this
+    account's autostart entries, units and crontab. A crontab line is shown only as a digest: it can hold secrets."""
+    if not home or unowned_cron is None:
+        return None
     root = Path(base)
-    places = [(root / "etc/systemd/system", "*.service", "/etc/systemd/system"), (root / "etc/systemd/system", "*.timer", "/etc/systemd/system")]
-    if home:
-        h = root / home.lstrip("/")
-        places += [(h / ".config/systemd/user", "*.service", "~/.config/systemd/user"), (h / ".config/systemd/user", "*.timer", "~/.config/systemd/user"),
-                   (h / ".config/autostart", "*.desktop", "~/.config/autostart")]
+    places = [("/etc/systemd/system", pattern, "/etc/systemd/system") for pattern in ("*.service", "*.timer", "*.socket", "*.path", "*.service.d/*.conf")]
+    places += [("/etc", "crontab", "/etc")]
+    places += [(f"{home}/.config/systemd/user", pattern, "~/.config/systemd/user") for pattern in ("*.service", "*.timer", "*.socket", "*.path", "*.service.d/*.conf")]
+    places += [(f"{home}/.config/autostart", "*.desktop", "~/.config/autostart")]
     out: list[str] = []
     for folder, pattern, shown in places:
-        found = _files(folder, pattern)
+        found = _found(root, folder, pattern, shown)
         if found is None:
             return None
-        out += [_described(p, f"{shown}/{p.name}") for p in found]
-    if unowned_cron is None:
-        return None
-    out += [_described(root / f.lstrip("/"), f) for f in unowned_cron]
+        out += found
+    for f in unowned_cron:
+        found = _found(root, os.path.dirname(f), os.path.basename(f), os.path.dirname(f))
+        if found is None:
+            return None
+        out += found
     rc, text = crontab
     if rc == 0:
-        out += [f"crontab: {line.split()[-1][:40]} [{digest(line)}]" for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    elif rc < 0:
+        out += [f"this account's crontab: an entry [{digest(line)}] (see `crontab -l`)" for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    elif not ("no crontab for" in text or "not found" in text):
         return None
     return sorted(out)
 
@@ -145,19 +170,16 @@ def linux_startup(base: str, home: str, unowned_cron: list[str] | None, crontab:
 def mac_startup(root: str, home: str) -> list[str] | None:
     """Launch agents and daemons added on this Mac. Login items added in System Settings are not read."""
     base = Path(root or "/")
-    places = [(base / "Library/LaunchAgents", "/Library/LaunchAgents"), (base / "Library/LaunchDaemons", "/Library/LaunchDaemons")]
-    if home:
-        places.append((base / home.lstrip("/") / "Library/LaunchAgents", "~/Library/LaunchAgents"))
+    places = [("/Library/LaunchAgents", "/Library/LaunchAgents"), ("/Library/LaunchDaemons", "/Library/LaunchDaemons")]
+    if not home:
+        return None
+    places.append((f"{home}/Library/LaunchAgents", "~/Library/LaunchAgents"))
     out: list[str] = []
     for folder, shown in places:
-        found = _files(folder, "*.plist")
+        found = _found(base, folder, "*.plist", shown)
         if found is None:
             return None
-        for p in found:
-            try:
-                out.append(f"{shown}/{p.name} [{hashlib.sha256(p.read_bytes()).hexdigest()[:12]}]")
-            except OSError:
-                out.append(f"{shown}/{p.name} [unreadable]")
+        out += found
     return sorted(out)
 
 

@@ -666,11 +666,18 @@ def linux_hardening(h: Host, d: dict, owners: Owners, images: dict[str, str]) ->
         f = line.split(":")
         if len(f) > 5 and f[2] == str(h.euid):
             home = f[5]
-    rc, text = h.run(["crontab", "-l"])
+    if not home and str(h.base) == "/":      # an account from a directory service is not in the file
+        try:
+            import pwd
+            home = pwd.getpwuid(h.euid).pw_dir
+        except (ImportError, KeyError):
+            home = ""
+    rc, text = h.run(["sh", "-c", "crontab -l 2>&1"])
+    seen_all = bool(procs.get("readable")) and (h.is_root or h.p("/proc/1").exists())   # with nothing readable, or other users' processes hidden, "all belong" is not known
     return {"dockerAccess": hardening.docker_access(h.run(["id", "-nG"]), h.is_root),
-            "unowned": sorted({str(r.get("exe") or r.get("name")) for r in flagged}) if owners.manager else None,
+            "unowned": sorted({str(r.get("exe") or r.get("name")) for r in flagged}) if owners.manager and (flagged or seen_all) else None,
             "processesUnread": procs.get("unreadable", 0),
-            "startup": hardening.linux_startup(str(h.base), home, cron, (0 if rc == 0 else 1 if rc > 0 else -1, text))}
+            "startup": hardening.linux_startup(str(h.base), home, cron, (rc, text))}
 
 
 def collect(deep: bool = False, base: str = "/", euid: int | None = None, runner=None, secrets: bool = False, updates: bool = False) -> dict:

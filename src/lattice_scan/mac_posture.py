@@ -202,7 +202,7 @@ def render(d: dict) -> str:
         L += ["", "LISTENING TCP PORTS  not read"]
     L += ["", f"FIREWALL  {word(d['firewall']['managers'][0]['enabled'])}", f"GATEKEEPER  {word(d['gatekeeper'])}", f"SYSTEM INTEGRITY PROTECTION  {word(d['sip'])}",
           f"FILEVAULT  {word(d['filevault'])}", f"AUTOMATIC LOGIN  {word(d['autoLogin'])}", f"THIS ACCOUNT IS AN ADMINISTRATOR  {word(d['administrator'], 'yes', 'no')}",
-          "", "LAUNCH AGENTS AND DAEMONS ADDED HERE  " + ("not read" if d.get("startup") is None else str(len(d["startup"])))] + [f"  {e}" for e in (d.get("startup") or [])[:30]] + ["", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
+          "", "LAUNCH AGENTS AND DAEMONS ADDED HERE  " + ("not read" if d.get("startup") is None else str(len(d["startup"])))] + [f"  {e}" for e in d.get("startup") or []] + ["", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
     if not d["observations"]:
         L.append("  nothing stood out in what could be read")
     for o in d["observations"]:

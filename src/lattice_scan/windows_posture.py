@@ -122,9 +122,11 @@ def allow_rules(reg) -> list[dict] | None:
         return None
     out = []
     for _, v in values:
-        f = dict(x.split("=", 1) for x in str(v).split("|") if "=" in x)
+        pairs = [x.split("=", 1) for x in str(v).split("|") if "=" in x]
+        f = dict(pairs)
         if f.get("Action") == "Allow" and f.get("Active") == "TRUE" and f.get("Dir") == "In":
-            out.append({"name": windows.text(f.get("Name", "")), "port": f.get("LPort", ""), "app": ntpath.basename(f.get("App", "")).lower()})
+            out.append({"name": windows.text(f.get("Name", "")), "ports": [v2 for k, v2 in pairs if k.startswith("LPort")], "protocol": f.get("Protocol", ""),
+                        "app": ntpath.basename(f.get("App", "")).lower()})
     return out
 
 
@@ -132,7 +134,14 @@ def rules_for(rules: list[dict] | None, port: int, program: str) -> str:
     """One sentence on the allow rules that name this port or program."""
     if rules is None:
         return " Inbound firewall rules were not read."
-    hit = [r for r in rules if r["port"] == str(port) or program and r["app"] == program.lower()]
+    def names(r: dict) -> bool:
+        for spec in r["ports"]:
+            for part in spec.split(","):
+                lo, _, hi = part.strip().partition("-")
+                if lo.isdigit() and int(lo) <= port <= int(hi if hi.isdigit() else lo):
+                    return True
+        return False
+    hit = [r for r in rules if r["protocol"] in ("", "6") and (names(r) or program and r["app"] == program.lower())]   # these sentences are about TCP ports
     named = ", ".join(sorted({r["name"] for r in hit if r["name"] and not r["name"].startswith("@")})[:3])
     return f" {len(hit)} inbound allow rule(s) name it" + (f" ({named})." if named else ".") if hit else " No local inbound allow rule names it (group policy rules are not read)."
 
@@ -292,7 +301,9 @@ def render(d: dict) -> str:
     L += ["", f"NETWORKS CONNECTED  {', '.join(d.get('networks') or []) or 'not read'}", f"USER ACCOUNT CONTROL  {word2(d.get('uac'), 'on', 'off')}",
           f"THIS ACCOUNT IS AN ADMINISTRATOR  {word2(d.get('administrator'), 'yes', 'no')}"]
     entries = d.get("startup")
-    L += ["", "STARTUP ENTRIES  " + ("not read" if entries is None else str(len(entries)))] + [f"  {e}" for e in (entries or [])[:30]]
+    L += ["", "STARTUP ENTRIES  (Run keys and Startup folders; scheduled tasks are not read)  " + ("not read" if entries is None else str(len(entries)))] + [f"  {e}" for e in entries or []]
+    outside = d.get("strangers")
+    L += ["", "PROGRAMS OUTSIDE WINDOWS LISTENING FOR OTHERS  " + ("not read" if outside is None else str(len(outside)))] + [f"  {e}" for e in outside or []]
     L += ["", "FOR A PERSON TO READ  (signals, not verdicts: each can be harmless)"]
     if not d["observations"]:
         L.append("  nothing stood out in what could be read")

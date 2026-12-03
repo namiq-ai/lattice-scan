@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 NamiQ LLC
 """Hardening readings and the record of what a person accepted."""
-import sys, tempfile, unittest
+import os, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -42,6 +42,28 @@ class Accepted(unittest.TestCase):
             self.assertIsNone(h.accepted(Path(d), "startup"))
 
 
+class Rules(unittest.TestCase):
+    def test_every_port_field_range_and_protocol(self):
+        reg = Reg({(wp.FIREWALL_RULES, "a"): "v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=3389|LPort=8080|Name=A|",
+                   (wp.FIREWALL_RULES, "b"): "v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=445|Name=U|",
+                   (wp.FIREWALL_RULES, "c"): "v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort2_10=5000-5010|Name=R|"})
+        rules = wp.allow_rules(reg)
+        self.assertIn("(A)", wp.rules_for(rules, 3389, ""))
+        self.assertIn("No local inbound allow rule", wp.rules_for(rules, 445, ""))
+        self.assertIn("(R)", wp.rules_for(rules, 5005, ""))
+
+    def test_the_two_run_views_and_startup_files_are_separate_items(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("one", "two"):
+                Path(d, name).mkdir()
+                Path(d, name, "a.bat").write_text("x")
+            first = h.windows_startup(Reg({}), [("this user", f"{d}/one"), ("all users", f"{d}/two")])
+            self.assertEqual(len(set(first)), 2)
+            Path(d, "one", "a.bat").write_text("changed")
+            self.assertNotEqual(first, h.windows_startup(Reg({}), [("this user", f"{d}/one"), ("all users", f"{d}/two")]))
+        self.assertEqual(len({label for _, _, label in h.RUN_KEYS}), 3)
+
+
 class Windows(unittest.TestCase):
     def test_posture_reads_uac_admin_startup_strangers_networks_and_rules(self):
         run_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
@@ -49,7 +71,7 @@ class Windows(unittest.TestCase):
                (wp.FIREWALL_RULES, "r1"): "v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=445|Name=Share rule|"}
         d = wp.collect(Reg(reg), runner(), today="2026-12-02")
         self.assertEqual((d["uac"], d["administrator"], d["networks"]), (False, True, ["Public"]))
-        self.assertEqual(len([e for e in d["startup"] if "Thing" in e]), 2)       # the HKLM and WOW6432Node keys of this invented registry read the same value only where set
+        self.assertEqual(len([e for e in d["startup"] if "Thing" in e]), 2)       # this invented registry answers HKLM and HKCU alike; each is its own item
         text = wp.render(d)
         self.assertIn("USER ACCOUNT CONTROL  off", text)
         self.assertIn("1 inbound allow rule(s) name it (Share rule)", text)
@@ -68,16 +90,46 @@ class Windows(unittest.TestCase):
 @unittest.skipIf(sys.platform == "win32", "reads a Linux tree")
 class Unix(unittest.TestCase):
     def test_linux_startup_changes_are_new_items(self):
+        none = (1, "no crontab for me")
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "etc/systemd/system/mine.service")
             p.parent.mkdir(parents=True)
             p.write_text("a")
-            first = h.linux_startup(d, "/home/me", [], (1, ""))
+            first = h.linux_startup(d, "/home/me", [], none)
             p.write_text("b")
-            self.assertNotEqual(first, h.linux_startup(d, "/home/me", [], (1, "")))
-            self.assertIsNone(h.linux_startup(d, "/home/me", None, (1, "")))
-            self.assertIsNone(h.linux_startup(d, "/home/me", [], (-1, "")))
-            self.assertEqual(len(h.linux_startup(d, "/home/me", [], (0, "# c\n@reboot /x/run\n"))), 2)
+            self.assertNotEqual(first, h.linux_startup(d, "/home/me", [], none))
+            self.assertIsNone(h.linux_startup(d, "/home/me", None, none))
+            self.assertIsNone(h.linux_startup(d, "", [], none))
+            self.assertIsNone(h.linux_startup(d, "/home/me", [], (1, "you are not allowed to use this program")))
+            got = h.linux_startup(d, "/home/me", [], (0, "# c\n@reboot curl https://x/?token=SECRET123\n"))
+            self.assertEqual(len(got), 2)
+            self.assertNotIn("SECRET123", " ".join(got))
+
+    def test_links_count_and_unreadable_files_cannot_be_accepted(self):
+        none = (1, "no crontab for me")
+        with tempfile.TemporaryDirectory() as d:
+            real = Path(d, "opt/x.service")
+            real.parent.mkdir(parents=True)
+            real.write_text("a")
+            link = Path(d, "etc/systemd/system/x.service")
+            link.parent.mkdir(parents=True)
+            link.symlink_to("/opt/x.service")
+            Path(d, "etc/systemd/system/masked.service").symlink_to("/dev/null")
+            got = h.linux_startup(d, "/home/me", [], none)
+            self.assertEqual(len(got), 1)
+            self.assertIn("-> /opt/x.service", got[0])
+            if os.geteuid() != 0:
+                os.chmod(real, 0)
+                self.assertIsNone(h.linux_startup(d, "/home/me", [], none))
+
+    def test_no_readable_process_is_not_all_owned(self):
+        from lattice_scan import posture
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d, "var/lib/dpkg/info/base.list")
+            db.parent.mkdir(parents=True)
+            db.write_text("/usr/bin/true\n")
+            out = posture.collect(base=d, euid=1000, runner=lambda c, timeout=30: (1, ""), updates=True)
+            self.assertIsNone(out["hardening"]["unowned"])
 
     def test_what_will_be_accepted_is_in_the_posture_text(self):
         from lattice_scan import posture
@@ -88,7 +140,8 @@ class Unix(unittest.TestCase):
             db = Path(d, "var/lib/dpkg/info/base.list")
             db.parent.mkdir(parents=True)
             db.write_text("/usr/bin/true\n")      # without a package database, cron files cannot be told apart and startup is "not read"
-            out = posture.collect(base=d, euid=1000, runner=lambda c, timeout=30: (1, ""), updates=True)
+            Path(d, "etc/passwd").write_text("me:x:1000:1000::/home/me:/bin/sh\n")
+            out = posture.collect(base=d, euid=1000, runner=lambda c, timeout=30: (1, "no crontab for me" if c[0] == "sh" else ""), updates=True)
             self.assertIn("/etc/systemd/system/mine.service", posture.render(out))
 
     def test_docker_group_and_unread_processes(self):

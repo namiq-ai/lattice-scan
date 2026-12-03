@@ -2267,7 +2267,7 @@ DESKTOP_PROGRAMS = ("google chrome", "microsoft edge", "mozilla firefox", "micro
 
 def with_exposure(imp: dict, installed: list[str], inv: dict) -> dict:
     from . import exposure
-    if sys.platform == "win32" and any(str(s).lower().startswith(DESKTOP_PROGRAMS) for s in installed):
+    if sys.platform == "win32" and installed and all(str(s).lower().startswith(DESKTOP_PROGRAMS) for s in installed):
         imp["exposure"] = {"class": "unknown", "text": "a desktop program: such a flaw is usually reached through a page or file you open; whether it also listens was not checked", "listeners": []}
         return imp
     if sys.platform in ("win32", "darwin"):
@@ -4386,7 +4386,7 @@ def linux_restart() -> tuple[bool | None, bool]:
 ACCEPTABLE = ("listeners", "startup")
 
 
-def accept_reviewed(keys: list[str]) -> int:
+def accept_reviewed(keys: list[str], yes: bool = False) -> int:
     """Record what is there now as reviewed by the person: shown first, so nothing is accepted unseen."""
     from . import hardening, posture
     if sys.platform == "win32":
@@ -4408,10 +4408,20 @@ def accept_reviewed(keys: list[str]) -> int:
             print(f"{key}: nothing to accept: it is not read on this system", file=sys.stderr)
             rc = 3
             continue
-        print(f"accepted as reviewed ({key}, {len(items)}):")
+        print(f"{key}, {len(items)}:")
         for item in items:
             print(f"  {item}")
+        if not yes:
+            if not sys.stdin.isatty():
+                print(f"{key}: nothing recorded. Read the list, then run again with --yes", file=sys.stderr)
+                rc = 3
+                continue
+            if input("Record all of these as reviewed by you? [y/N] ").strip().lower() != "y":
+                print(f"{key}: nothing recorded", file=sys.stderr)
+                rc = 3
+                continue
         hardening.record(OUT, key, items, write_private)
+        print(f"{key}: recorded as reviewed")
     if TEMP_RECORDS:
         print("this run keeps its records in a temporary folder, so the acceptance will not be remembered: use --keep", file=sys.stderr)
         rc = 3
@@ -4424,7 +4434,7 @@ def cmd_score(a, scan_args) -> int:
     import io
     from . import hardening, posture, score
     if a.accept:
-        return accept_reviewed(a.accept)
+        return accept_reviewed(a.accept, getattr(a, "yes", False))
     kept = {k: hardening.accepted(OUT, k) for k in ACCEPTABLE}
     RESULT.clear()
     buf = io.StringIO()
@@ -4960,7 +4970,8 @@ def _main() -> int:
     gk.add_argument("--force", action="store_true", help="ask even though a key is already stored")
     sc = sub.add_parser("score", help="run the recent scan and posture together and give one score out of 100 with the actions that raise it; the score is not sent anywhere")
     sc.add_argument("--details", action="store_true", help="also print the full scan and posture text")
-    sc.add_argument("--accept", action="append", choices=["listeners", "startup"], help="record the listeners or startup entries there now as reviewed by you (they are printed); no scan is run")
+    sc.add_argument("--accept", action="append", choices=["listeners", "startup"], help="print the listeners or startup entries there now and, after you confirm, record them as reviewed by you; no scan is run")
+    sc.add_argument("--yes", action="store_true", default=argparse.SUPPRESS, help="with --accept: record without asking (you have read the list)")
     sc.add_argument("--format", choices=["console", "json"], default="console", help="what to print (default console)")
     sc.add_argument("--no-distro", action="store_true", default=argparse.SUPPRESS, help="send nothing for the distribution's own verdict")
     sc.add_argument("--quiet", "-q", action="store_true", default=argparse.SUPPRESS, help="print no progress (also LATTICE_SCAN_PROGRESS=0)")

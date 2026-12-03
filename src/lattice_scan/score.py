@@ -122,7 +122,7 @@ def windows(post: dict, accepted: dict | None = None) -> tuple[list[dict], list[
     admin = post.get("administrator")
     c.append(judged("hardening", "admin", 4, None if admin is None else not admin, "this account is not an administrator", "this account is an administrator",
                     "whether this account is an administrator was not read", "Use a standard account day to day"))
-    c.append(review("hardening", "startup", 3, "startup entries", post.get("startup"), kept.get("startup")))
+    c.append(review("hardening", "startup", 3, "startup entries (scheduled tasks are not read)", post.get("startup"), kept.get("startup")))
     return c, caps
 
 
@@ -261,7 +261,7 @@ def macos(post: dict, accepted: dict | None = None) -> tuple[list[dict], list[tu
     c.append(judged("hardening", "autologin", 4, None if login is None else not login, "automatic login is off", "automatic login is on", "automatic login could not be read", "Turn automatic login off"))
     c.append(judged("hardening", "admin", 4, None if admin is None else not admin, "this account is not an administrator", "this account is an administrator",
                     "whether this account is an administrator was not read", "Use a standard account day to day"))
-    c.append(review("hardening", "startup", 3, "launch agents and daemons", post.get("startup"), (accepted or {}).get("startup")))
+    c.append(review("hardening", "startup", 3, "launch agents and daemons (login items are not read)", post.get("startup"), (accepted or {}).get("startup")))
     return c, caps
 
 
