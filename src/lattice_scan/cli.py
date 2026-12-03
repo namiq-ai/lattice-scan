@@ -832,6 +832,7 @@ class Lattice:
 from lattice_scan import report  # noqa: E402
 from lattice_scan import macos as macos_reader  # noqa: E402
 from lattice_scan import windows as windows_reader  # noqa: E402
+from lattice_scan import windows_updates  # noqa: E402
 from lattice_scan import lattice_version as lv  # noqa: E402   # the one implementation of versions, ranges, product ids and the verdict ladder
 from lattice_scan import lattice_identity as li  # noqa: E402   # the identity join: an installed package meets a CVE through its package identity
 from lattice_scan import identities as identity_list  # noqa: E402   # the signed list of package identities per exploited CVE
@@ -1500,7 +1501,7 @@ def stop_unsupported_system() -> None:
 
 
 WINDOWS_STOP = ("This computer runs Windows. This part (--discover --all, --report, --exposed, posture --attack, inventory --share) cannot read Windows yet, so it would report nothing, and that would not mean safe.\n"
-                "These work on Windows: lattice-scan --cve CVE-..., recent, posture, enrich, and project <folder>.")
+                "These work on Windows: py -m lattice_scan --cve CVE-..., recent, posture, enrich, and project <folder>.")
 
 
 def stop_on_windows() -> None:
@@ -1813,9 +1814,24 @@ def inventory_words(inv: dict) -> set[str]:
     return have
 
 
+def unnamed_product(entry: dict) -> bool:
+    """CISA's "Multiple Products" (or "Multiple Chipsets" ...) names no single thing: no installed name can be compared with it."""
+    return bool(re.match(r"\s*multiple\b", str(entry.get("product", "")), re.I))
+
+
+def component_absent_why(entry: dict, inv: dict) -> str:
+    """The identity list's reason when the package is installed but not the component the flaw is in; "" otherwise."""
+    if not entry.get("cve"):
+        return ""
+    ident = identity_match(dict(entry), inv)
+    return ident[1] if ident is not None and ident[0] == "absent" else ""
+
+
 def not_checked_why(entry: dict, inv: dict) -> str:
     if inv.get("family") == "windows" and str(entry.get("vendor", "")).lower() == "microsoft":
         return "this tool cannot tell whether this Microsoft product or Windows part is on this PC; read the advisory"
+    if unnamed_product(entry):
+        return f"CISA names no single product ({entry.get('product', '')}), so nothing could be compared; read the advisory"
     return "its product name has no word this tool can compare with an installed name; read the advisory"
 
 
@@ -1825,7 +1841,11 @@ def not_checked(entry: dict, inv: dict) -> bool:
     installed names is ruled out instead: nothing of theirs is installed."""
     if inv.get("family") == "windows" and str(entry.get("vendor", "")).lower() == "microsoft" and not windows_reader.parts(entry, inv):
         return True   # Windows has many parts, server roles and Store apps this tool does not read: a Microsoft CVE it cannot place is never ruled out
-    if words(str(entry.get("product", "")).lower()) or entry.get("matchBasis") == "component-absent":
+    if entry.get("matchBasis") == "component-absent":
+        return False
+    if unnamed_product(entry):
+        return not component_absent_why(entry, inv)   # nothing was compared, and a vendor's absence cannot be shown from names: never ruled out
+    if words(str(entry.get("product", "")).lower()):
         return False
     vendor = words(str(entry.get("vendor", "")).lower())
     return not vendor or bool(vendor & inventory_words(inv))
@@ -1981,6 +2001,8 @@ def name_candidate(entry: dict, inv: dict) -> tuple[str, list[str], list[str]] |
         found = windows_reader.parts(entry, inv)   # Windows itself, Defender, Office and the programs NVD (or, in the recent list, CISA) names
         if found:
             return "this CVE names " + ", ".join(p["label"] for p in found), [p["label"] for p in found], [p["version"] for p in found]
+    if unnamed_product(entry):
+        return None
     if (vendor == "linux" and product == "kernel" or "linux kernel" in product) and inv.get("family") != "macos" and inv.get("kernel"):
         # a Mac's Darwin number is not a Linux kernel number; an inventory with no kernel version (an imported one) has no running kernel to match
         return f"kernel in use is {inv['kernel']}", [f"kernel {inv['kernel']}"], [inv["kernel"]]
@@ -2242,6 +2264,9 @@ def posture_data() -> dict | None:
 
 def with_exposure(imp: dict, installed: list[str], inv: dict) -> dict:
     from . import exposure
+    if sys.platform == "win32":
+        imp["exposure"] = {"class": "unknown", "text": "not labelled on Windows yet: run posture to see the listening ports", "listeners": []}
+        return imp
     imp["exposure"] = exposure.label(installed, inv["packages"], posture_data() if any(not s.startswith("container image ") for s in installed) else None)
     return imp
 
@@ -2572,6 +2597,14 @@ def state() -> dict[str, dict]:
 
 def show_inventory(inv: dict, full: bool = False) -> None:
     """The inventory for a person: totals and a short summary. The lists (every package, snap and image) are in inventory.json; full=True (--list) prints them."""
+    if inv.get("family") == "windows":
+        print(f"inventory {inv['hash']}: {inv['os']}, restartRequired={inv['restartRequired']}")
+        if full:
+            print(f"\nprograms ({len(inv['packages'])}):" + "".join(f"\n  {n:<44} {v}" for n, v in sorted(inv["packages"].items())))
+        else:
+            print(f"programs: {len(inv['packages'])}\n\nfull list: {OUT / 'inventory.json'}  (or run again with --list)")
+        print("\nWINDOWS UPDATES" + "".join(f"\n  {x}" for x in windows_updates.status(inv.get("osInfo") or {}, TODAY)["lines"]))
+        return
     print(f"inventory {inv['hash']}: {inv['os']}, kernel {inv['kernel']}, node {inv.get('node') or '-'}, restartRequired={inv['restartRequired']}")
     h = inv.get("host") or {}
     if h:
@@ -2627,8 +2660,9 @@ def detail_files(inv: dict) -> None:
     print(f"\nDETAILED RESULT FILES  ({OUT}, private to this user; they name this host's software, so do not share or commit them)")
     for n, what in here:
         print(f"  {n:<15} {what}")
-    print("  lattice-scan list            every recorded finding and its status\n  lattice-scan impact CVE-...  the full impact detail of one finding\n"
-          "  lattice-scan resolve CVE-... --status fixed --proof \"...\"   record the outcome")
+    run = command()
+    print(f"  {run} list            every recorded finding and its status\n  {run} impact CVE-...  the full impact detail of one finding\n"
+          f"  {run} resolve CVE-... --status fixed --proof \"...\"   record the outcome")
 
 
 RESULT: dict[str, list[list[str]]] = {}
@@ -2804,14 +2838,16 @@ def cmd_run(a) -> int:
                 rows.append([cve, *cells(e), "skipped", f"added {e['added']}, outside the discovery window"])
                 continue  # discovery only reports the window; ids you named are always read
             read += 1
-            progress(f"{tag}  CISA lists {e['vendor'] or '-'} {e['product'] or '-'}; comparing with {len(inv['packages'])} packages, {len(inv['snaps'])} snaps, "
-                     f"{len(inv['images'])} container image names and the kernel ({inv['kernel'] or 'unknown'}) ...")
+            against = counted(inv) if inv.get("family") == "windows" else (f"{len(inv['packages'])} packages, {len(inv['snaps'])} snaps, "
+                                                                          f"{len(inv['images'])} container image names and the kernel ({inv['kernel'] or 'unknown'})")
+            progress(f"{tag}  CISA lists {e['vendor'] or '-'} {e['product'] or '-'}; comparing with {against} ...")
             m = candidate(e, inv)
-            progress(f"{tag}  " + (f"CANDIDATE: {m[0]}" if m else "no installed package, snap, image or kernel matches the product"))
+            progress(f"{tag}  " + (f"CANDIDATE: {m[0]}" if m else "no installed program matches the product" if inv.get("family") == "windows"
+                                   else "no installed package, snap, image or kernel matches the product"))
             nc = m is None and not_checked(e, inv)
             rows.append([cve, *cells(e), ("RECORDED" if cve in known else "LEAD" if e.get("matchBasis") == "lead" else "CANDIDATE") if m else "NOT CHECKED" if nc else "unmatch",
                          m[0] if m else (not_checked_why(e, inv) if nc
-                                         else "no package, snap, image or kernel matches" if e.get("matchBasis") != "component-absent"
+                                         else no_match(inv) if e.get("matchBasis") != "component-absent"
                                          else "its package is installed, but not the component the flaw is in")])
             if m and cve in known:
                 imp = with_exposure(impact(e, inv, m[1], m[2]), m[1], inv)
@@ -2830,6 +2866,7 @@ def cmd_run(a) -> int:
                     again_hits.append((e, why, imp))
             seen.add(cve)
         distribution_verdicts(a, lat, inv, hits + again_hits, rows)
+        vendor_build_checks(inv, hits + again_hits, rows, {x["cve"] for x, _, _ in again_hits})
     except LatticeError as err:
         write_private(seen_f, json.dumps(sorted(seen)))
         scanlog(f"STOPPED after {read} read, {len(hits)} candidates: {err}")
@@ -2883,7 +2920,9 @@ def cmd_run(a) -> int:
     detail_files(inv)
     from . import exposure as _e2
     cov = _e2.coverage(posture_data())
-    if not cov["read"]:
+    if inv.get("family") == "windows":
+        print(f"COVERAGE: exposure labels are not built for Windows yet; run {command()} posture to see the listening ports.")
+    elif not cov["read"]:
         print("COVERAGE: the running layer (listeners, services) could not be read, so no exposure label was given.")
     elif cov["deep"]:
         print(f"COVERAGE: {cov['unownedProcesses']} running program(s) and {cov['unownedPersistence']} persistence entr(ies) belong to no package; they cannot be matched by name and are not checked here (see posture --deep).")
@@ -3423,6 +3462,8 @@ def refine(imp: dict | None) -> tuple[str, str] | None:
     if vc.get("verdict") == "in-range":
         if inst.startswith("kernel "):
             return "VERIFY", "upstream number only: this kernel is a distro or vendor build, check its changelog or the vendor's advisory before treating it as exposed"
+        if vc.get("basis") == "vendor-build":
+            return None      # a vendor's own build is inside the range: no distribution package's changelog speaks for it
         if vc.get("basis") in ("distribution", "registry"):
             return None      # the distribution's own verdict names a package before its fix: one changelog line on another package cannot turn that into "likely fixed"
         if imp.get("changelogNamesCve") and DISTRO_REV.search(inst):
@@ -3524,8 +3565,29 @@ def print_bare(ids: list[str], inv: dict) -> None:
             print("      namiq.io's list of recent CVEs does not have it either. Read the record at https://nvd.nist.gov/vuln/detail/" + cve + " and the vendor advisory.")
 
 
+def counted(inv: dict) -> str:
+    """What was compared, in this system's words: a Windows PC has programs, not packages, snaps or a kernel."""
+    if inv.get("family") == "windows":
+        return f"{len(inv['packages'])} installed programs"
+    return f"{len(inv['packages'])} packages, {len(inv['snaps'])} snaps, {len(inv['images'])} running images and {len(inv.get('imageDetails') or {})} opened images"
+
+
+def no_match(inv: dict) -> str:
+    return "no installed program matches" if inv.get("family") == "windows" else "no package, snap, image or kernel matches"
+
+
+def command() -> str:
+    """How to start this tool in what is printed: Windows often does not find the short command after a pip install."""
+    return "py -m lattice_scan" if sys.platform == "win32" else "lattice-scan"
+
+
 def why_not(entry: dict, inv: dict) -> str:
     """Why a CISA entry matched nothing here: the distinctive words of its product, and which of them this machine has."""
+    absent = component_absent_why(entry, inv)   # the package IS installed and named by the list: the flaw's component is not
+    if absent:
+        return f"its package is installed, but not the component the flaw is in ({absent})"
+    if unnamed_product(entry):
+        return f"NOT CHECKED: CISA names no single product ({entry.get('product', '')}), so nothing could be compared"
     want = words(entry.get("product", "").lower())
     if not want:
         vendor = words(entry.get("vendor", "").lower())
@@ -3534,9 +3596,12 @@ def why_not(entry: dict, inv: dict) -> str:
         return "NOT CHECKED: its product name has no distinctive word to compare" + (" and the vendor's name is installed" if vendor else "")
     have = inventory_words(inv)
     found, missing = sorted(w for w in want if w in have), sorted(w for w in want if w not in have)
-    return (f"needs all of: {', '.join(sorted(want))}; this machine has {', '.join(found) if found else 'none of them'}"
-            + (f" (missing: {', '.join(missing)})" if found and missing else "") + f" among {len(inv['packages'])} packages, {len(inv['snaps'])} snaps, "
-            f"{len(inv['images'])} running images and {len(inv.get('imageDetails') or {})} opened images")
+    if not missing:   # the words are here, so "needs them" would contradict "has them": say what ruled it out
+        listed = entry.get("cve", "") in ((IDENTITY or {}).get("rows") or {}) and inv.get("family") not in ("macos", "windows")
+        return (f"the installed names hold {', '.join(found)}, but " + ("the identity list names other packages for this CVE" if listed else "not as this product")
+                + f" (compared {counted(inv)})")
+    return (f"needs all of: {', '.join(sorted(want))}; this {'PC' if inv.get('family') == 'windows' else 'machine'} has {', '.join(found) if found else 'none of them'}"
+            + (f" (missing: {', '.join(missing)})" if found else "") + f" among {counted(inv)}")
 
 
 def feed_detail(r: dict, kind: str, inv: dict, reason: str = "") -> str:
@@ -3566,7 +3631,7 @@ def feed_detail(r: dict, kind: str, inv: dict, reason: str = "") -> str:
         bits.append(f"namiq.io list priority: {r['priority']}")
     out.append("      " + "; ".join(bits))
     out.append("      " + (f"why it is a watch: {reason}" if kind != "exploited" else "why not checked: " + not_checked_why({"vendor": r.get("vendor", "")}, inv) if unplaced else "why no match: " + why_not(r, inv)))
-    out.append(f"      full detail from Lattice (one id is sent): lattice-scan --cve {r['id']}")
+    out.append(f"      full detail from Lattice (one id is sent): {command()} --cve {r['id']}")
     return "\n".join(out)
 
 
@@ -3666,7 +3731,7 @@ def cmd_recent(a) -> int:
             rows.append([r["id"], *feed_cells(r), "NOT CHECKED", not_checked_why(entry, inv) + " (not sent to Lattice)"])
             details.append(feed_detail(r, "exploited", inv))
         else:
-            rows.append([r["id"], *feed_cells(r), "unmatch", "no package, snap, image or kernel matches (not sent to Lattice)"])
+            rows.append([r["id"], *feed_cells(r), "unmatch", no_match(inv) + " (not sent to Lattice)"])
             details.append(feed_detail(r, "exploited", inv))
     watch = 0
     crit_unplaced = 0
@@ -3674,7 +3739,7 @@ def cmd_recent(a) -> int:
         for r in feed["critical"]:
             entry = {"cve": r["id"], "vendor": r.get("vendor", ""), "product": r.get("product", "")}
             m = candidate(entry, inv)
-            if not m and inv.get("family") == "windows" and not_checked(entry, inv):
+            if not m and not_checked(entry, inv):
                 crit_unplaced += 1
             if m:
                 watch += 1
@@ -3696,7 +3761,7 @@ def cmd_recent(a) -> int:
     crit = 0 if a.no_critical else len(feed["critical"])
     head = (f"recent {TODAY} ({getattr(a, 'window_name', None) or a.period}, {feed['from'] or '?'} to {feed['to'] or '?'}): {len(feed['exploited'])} exploited and {len(feed['critical'])} critical CVEs read from namiq.io "
             f"(as of {feed['asOf'] or '?'}). Checked against this host's software: exploited {considered - len(look) - len(unread) - len(unchecked)} ruled out, {len(look) + len(unread)} may match"
-            + (f", {len(unchecked)} not checked (no word to compare)" if unchecked else "") + "; "
+            + (f", {len(unchecked)} not checked (nothing to compare)" if unchecked else "") + "; "
             + (f"critical {crit - watch - crit_unplaced} ruled out, {watch} may match" + (f", {crit_unplaced} not checked" if crit_unplaced else "") if not a.no_critical else "critical not checked (--no-critical)") + ".")
     if unread:
         head += f" {len(unread)} may match but were not read (--max-read {cap}); they are listed as skipped."
@@ -3717,7 +3782,7 @@ def cmd_recent(a) -> int:
     for block in details:
         print(block)
     print_earlier(earlier)
-    print("That is not the same as safe: the list holds only what was recently added. To check a CVE you know of, run: lattice-scan --cve CVE-YYYY-NNNN")
+    print(f"That is not the same as safe: the list holds only what was recently added. To check a CVE you know of, run: {command()} --cve CVE-YYYY-NNNN")
     return 0
 
 
@@ -3901,6 +3966,67 @@ def changelog_checked(installed: list[str], inv: dict) -> bool:
     return any(Path(f"/usr/share/doc/{n}/{f}").is_file() for n in names for f in ("changelog.Debian.gz", "changelog.gz"))
 
 
+# a package a vendor ships as its own build -> the NVD product whose version numbers it carries. No distribution has a record of it.
+VENDOR_BUILDS = {"google-chrome-stable": "google/chrome"}
+
+
+def vendor_copies(imp: dict, name: str, inv: dict) -> list[tuple[str, str, str]]:
+    """(the installed string, version, image or "") for each copy of a vendor's package among what matched: on the host and inside container images."""
+    from .scan_report_flow import entry_parts
+    out = []
+    for s in imp.get("installed") or []:
+        got, version, image = entry_parts(s)
+        if got == name:
+            out.append((s, version if image else str((inv.get("packages") or {}).get(name) or version), image))
+    return out
+
+
+def vendor_build_checks(inv: dict, found: list, rows: list, recorded: set | None = None) -> None:
+    """Google's own Chrome package, on the host or inside an image, is judged against NVD's Chrome range, and each copy is named in the version check. A copy
+    inside the range keeps the entry a candidate whatever the distribution said about other packages; a copy that cannot be compared means it is never shown fixed."""
+    for e, _, imp in found:
+        for name, product in VENDOR_BUILDS.items():
+            copies = vendor_copies(imp, name, inv)
+            before = imp.get("versionCheck") or {}
+            if not copies or before.get("verdict") == "lead":
+                continue
+            rs = [r for r in e.get("ranges") or [] if str(r.get("product", "")).lower() == product]
+            judged = []
+            for _, raw, image in copies:
+                label = f"{name} {raw}" + (f" (image {image})" if image else "")
+                v = upstream(raw)
+                res = [in_range(v, r) for r in rs] if v else []
+                if any(res):
+                    judged.append(("in-range", f"{label} is inside {product} {fmt_range(rs[res.index(True)])}"))
+                elif res and all(x is False for x in res):
+                    judged.append(("outside-range", f"{label} is outside {product} " + ", ".join(fmt_range(r) for r in rs[:4])))
+                else:
+                    judged.append(("undetermined", f"{label}: no Chrome version range could be compared"))
+            order = ("in-range", "undetermined", "outside-range")
+            judged.sort(key=lambda j: order.index(j[0]))
+            kind, said = judged[0][0], "; ".join(j[1] for j in judged)
+            others = [s for s in imp["installed"] if s not in [c[0] for c in copies]]
+            old = before.get("verdict", "undetermined")
+            verdict = "in-range" if kind == "in-range" else kind if not others else "undetermined" if kind == "undetermined" and old == "outside-range" else old
+            why = said if not others else "; ".join(x for x in ((said, before.get("why", "")) if kind == verdict else (before.get("why", ""), said)) if x)
+            after = {**before, "verdict": verdict, "why": why[:900]}
+            if verdict != old or not others:   # the distribution's basis and reason belong to its own verdict, not to this one
+                after.pop("basis", None)
+                after.pop("reason", None)
+                if verdict == "undetermined":
+                    after["reason"] = "vendor-build"
+            if kind == "in-range":
+                after["basis"] = "vendor-build"   # says what decided it, so refine() cannot read another package's changelog as "likely fixed"
+            imp["versionCheck"] = after
+            append("findings.jsonl", {"event": "impact", "ref": e["cve"], "on": TODAY, "impact": imp})
+            for row in rows:
+                if row and row[0] == e["cve"] and row[-2] == "FIXED":
+                    if verdict == "outside-range":
+                        row[-1] = f"{row[-1]}; {said}"
+                    else:
+                        row[-2], row[-1] = "RECORDED" if e["cve"] in (recorded or set()) else "CANDIDATE", why[:900]
+
+
 def distribution_verdicts(a, lat: "Lattice", inv: dict, found: list, rows: list) -> None:
     """For candidates that joined by package identity, ask Lattice for the distribution's or registry's own verdict, after consent, and use it.
 
@@ -3960,6 +4086,7 @@ SEEN: dict = {}     # what Lattice answered from in this run (graph snapshot, pr
 # Why an undetermined result is undetermined, as one code a person can read: the server's reason code (graph_affects "reason") when the distribution was
 # asked, otherwise what the client knows (the kernel rule, a name match, no version range). Order of the printed breakdown.
 UNDETERMINED_REASONS = {
+    "vendor-build": "a vendor's own build could not be compared",
     "release-not-covered": "the distribution has no record for this release",
     "other-releases-only": "the distribution's data covers other releases only",
     "investigating": "the distribution is still investigating",
@@ -4028,13 +4155,21 @@ def receipt(inv: dict, rows: list, read: int, impacts: dict | None = None) -> di
             reasons[k] = reasons.get(k, 0) + 1
     data = {k: v for k, v in (("catalogueAsOf", (lst or {}).get("exploitedAsOf")), ("identityListAgeDays", (lst or {}).get("ageDays")),
                               ("graphSnapshot", SEEN.get("snapshot")), ("indexAsOf", SEEN.get("indexAsOf"))) if v not in (None, "")}
-    return {"cvesRead": read, "results": results, "undetermined": dict(sorted(reasons.items(), key=lambda x: -x[1])), "data": data, "identityList": idl,
-            "artefacts": by_source, "notCovered": not_covered}
+    rec = {"cvesRead": read, "results": results, "undetermined": dict(sorted(reasons.items(), key=lambda x: -x[1])), "data": data, "identityList": idl,
+           "artefacts": by_source, "notCovered": not_covered}
+    if inv.get("family") == "windows":
+        rec["windowsUpdates"] = windows_updates.status(inv.get("osInfo") or {}, TODAY)["lines"]
+    return rec
 
 
 def print_receipt(rec: dict) -> None:
     """The receipt as lines for a person, written only from the receipt object (the JSON carries the same object)."""
     idl = rec["identityList"]
+    if rec.get("windowsUpdates"):
+        print("WINDOWS UPDATES")
+        for line in rec["windowsUpdates"]:
+            print(f"  {line}")
+        print()
     print("WHAT THIS RUN COVERED")
     print(f"  CVEs read: {rec['cvesRead']}; results: " + (", ".join(f"{k} {v}" for k, v in sorted(rec["results"].items())) or "none"))
     if idl.get("generation") is not None:
@@ -4178,7 +4313,7 @@ def windows_posture_command(a) -> int:
         stop_on_windows()
     if getattr(a, "posture_deep", False) or getattr(a, "deep", False):
         progress("[posture] there is no deep scan on Windows yet: running the quick one")
-    d = windows_posture.collect(progress=progress)
+    d = windows_posture.collect(progress=progress, today=TODAY)
     progress(f"[posture] done: {len(d['ports'])} listening sockets, {len(d['observations'])} signals for a person to read")
     text = posture.dump(d)
     if a.json:

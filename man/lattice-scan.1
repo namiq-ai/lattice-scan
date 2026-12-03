@@ -379,7 +379,7 @@ Also write the full result to FILE, mode 0600. It names this host's processes: d
 .B \-\-quiet
 Print no progress.
 .PP
-Windows and macOS are not covered. A hostile process can hide from any tool that runs as the same user it runs as; this is a first look, not a replacement for monitoring.
+A Windows PC has its own quick reading (update state, antivirus, remote desktop, firewall, listening ports); macOS is not covered. A hostile process can hide from any tool that runs as the same user it runs as; this is a first look, not a replacement for monitoring.
 .SH STARTING WITHOUT A CVE ID
 .SS recent
 Reads two lists published at namiq.io, one of CVEs CISA lists as exploited and one of CVEs scored critical and not known to be exploited, for a period: \fBall\fR (everything in the list: the weekly and the open parts; the default), \fBdaily\fR (added or published in the last day or two), \fBweekly\fR (the last seven days, which includes daily) or \fBopen\fR (exploited entries CISA added before the weekly window but within the last 30 days, overdue first, where overdue means that CISA's due date has passed and says nothing about any machine; it has no critical part).

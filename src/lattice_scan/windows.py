@@ -88,7 +88,8 @@ def read_os(reg) -> dict:
         name = name.replace("Windows 10", "Windows 11")
     shown = text(reg.value(HKLM, VERSION_KEY, "DisplayVersion")) or text(reg.value(HKLM, VERSION_KEY, "ReleaseId"))
     version = f"10.0.{build}.{ubr}"
-    return {"family": "windows", "version": version, "release": release, "server": server, "label": " ".join(x for x in (name, shown) if x)}
+    return {"family": "windows", "version": version, "release": release, "server": server, "label": " ".join(x for x in (name, shown) if x),
+            "edition": text(reg.value(HKLM, VERSION_KEY, "EditionID"))}
 
 
 def app_name(display: str) -> str:
@@ -309,12 +310,11 @@ def judge(part: dict) -> dict:
 
 
 def check(entry: dict, inv: dict) -> dict:
-    """One verdict for the entry: in-range if any part is, else undetermined if any is, else outside-range."""
+    """One verdict for the entry: in-range if any part is, else undetermined if any is, else outside-range. The reason names EVERY part's result, the deciding
+    ones first, so a program that is past the fix is not hidden behind one that could not be judged."""
     results = [judge(p) for p in parts(entry, inv)]
     if not results:
         return {"verdict": "undetermined", "why": "no version of what this CVE names was read here"}
-    for want in ("in-range", "undetermined"):
-        hits = [r for r in results if r["verdict"] == want]
-        if hits:
-            return {"verdict": want, "why": "; ".join(r["why"] for r in hits)}
-    return {"verdict": "outside-range", "why": "; ".join(r["why"] for r in results)}
+    order = ("in-range", "undetermined", "outside-range")
+    results.sort(key=lambda r: order.index(r["verdict"]))
+    return {"verdict": results[0]["verdict"], "why": "; ".join(r["why"] for r in results)}
