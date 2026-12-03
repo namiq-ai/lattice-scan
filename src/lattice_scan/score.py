@@ -23,7 +23,8 @@ def check(area: str, key: str, points: int, state: str, why: str, action: str = 
     """state: pass | fail | unknown | unbuilt. `got` is given only where a check earns part of its points."""
     if got is None:
         got = points if state == "pass" else 0
-    return {"area": area, "key": key, "points": points, "state": state, "got": got, "why": why, "action": action if state in ("fail", "unknown") else ""}
+    return {"area": area, "key": key, "points": points, "state": state, "got": got, "pending": points - got if state == "unknown" else 0, "why": why,
+            "action": action if state in ("fail", "unknown") else ""}
 
 
 def unbuilt(area: str, key: str, points: int, what: str) -> dict:
@@ -37,21 +38,34 @@ def judged(area: str, key: str, points: int, value: bool | None, good: str, bad:
 
 # ---------------------------------------------------------------- known exploited flaws (all systems)
 
-def exploited(findings: list[dict] | None, not_checked: int = 0) -> tuple[list[dict], list[tuple[int, str]]]:
-    """findings: open candidates, each {'cve', 'verdict', 'overdue'}; None when the scan did not finish."""
+def exploited(findings: list[dict] | None, not_compared: int = 0, unread: int = 0, stale: str = "") -> tuple[list[dict], list[tuple[int, str]]]:
+    """findings: open candidates, each {'cve', 'verdict', 'overdue'}; None when the scan did not finish. Entries that could not be compared hold points back;
+    matches that were not read, or saved or old data, mean nothing is earned: neither shows the machine is clear of them."""
     if findings is None:
         return [check("exploited", "exploited", 25, "unknown", "the scan did not finish", "Run the scan again with a connection")], []
     hit = [f for f in findings if f["verdict"] == "in-range"]
     unsure = [f for f in findings if f["verdict"] == "undetermined"]
     lost = min(25, PER_AFFECTED * len(hit) + PER_UNDETERMINED * len(unsure))
-    said = f"{len(hit)} affected and {len(unsure)} undetermined of the recent known-exploited list" + (f"; {not_checked} entries could not be compared" if not_checked else "")
-    action = ""
+    held = 25 - lost if unread or stale else min(25 - lost, PER_UNDETERMINED * not_compared)
+    said = f"{len(hit)} affected and {len(unsure)} undetermined among the open findings and the recent known-exploited list"
+    said += f"; {not_compared} entries could not be compared" if not_compared else ""
+    said += f"; {unread} possible matches were not read" if unread else ""
+    said += f"; {stale}" if stale else ""
+    acts = []
     if hit:
-        action = "Update the affected software (" + ", ".join(f["cve"] for f in hit[:4]) + (" ..." if len(hit) > 4 else "") + ")"
+        acts.append("Update the affected software (" + ", ".join(f["cve"] for f in hit[:4]) + (" ..." if len(hit) > 4 else "") + ")")
     if unsure:
-        action += ("; then " if action else "") + "check the undetermined ones against the vendor's advisory and record the result with `resolve` (" + ", ".join(f["cve"] for f in unsure[:4]) + (" ..." if len(unsure) > 4 else "") + ")"
+        acts.append("check the undetermined ones against the vendor's advisory and record the result with `resolve` (" + ", ".join(f["cve"] for f in unsure[:4]) + (" ..." if len(unsure) > 4 else "") + ")")
+    if unread:
+        acts.append("read every match (`recent --max-read 200`, which needs a key above 20)")
+    if stale:
+        acts.append("run the scan again with a connection")
+    if not_compared and not unread and not stale:
+        acts.append("read the advisories of the entries listed as NOT CHECKED")
     caps = [(CAP_OVERDUE, "an affected version is past CISA's patch date")] if any(f.get("overdue") for f in hit) else []
-    return [check("exploited", "exploited", 25, "pass" if not lost else "fail", said, action, got=25 - lost)], caps
+    c = check("exploited", "exploited", 25, "fail" if lost else "unknown" if held else "pass", said, "; then ".join(acts), got=25 - lost - held)
+    c["pending"] = held
+    return [c], caps
 
 
 # ---------------------------------------------------------------- Windows
@@ -65,11 +79,15 @@ def windows(post: dict) -> tuple[list[dict], list[tuple[int, str]]]:
                     "the Windows release is no longer supported", "support or ESU enrollment could not be established", "Move to a supported release, or enroll in Extended Security Updates"))
     c.append(judged("updates", "current", 15, None if behind is None else not behind, "the build is not older than the newest update this version knows",
                     "the build is behind on updates", "the build could not be compared", "Run Windows Update until nothing is left"))
-    c.append(judged("updates", "restart", 5, not post.get("restartPending"), "no sign of a pending restart", "a restart is pending", "", "Restart the PC"))
+    pending = post.get("restartPending")
+    c.append(judged("updates", "restart", 5, False if pending else True if pending is False and post.get("restartRead", True) else None, "no sign of a pending restart",
+                    "a restart is pending", "whether a restart is pending could not be read", "Restart the PC"))
     if behind or support == "ended":
         caps.append((CAP_UPDATES, "behind on updates or on an unsupported release"))
     products = post.get("antivirus")
     active = None if products is None else [p for p in products if p["state"] == "on"]
+    if active == [] and any(p["state"] == "unknown" for p in products):
+        active = None   # a state this tool cannot decode is not "off"
     c.append(judged("protection", "antivirus", 10, None if active is None else bool(active), "an antivirus is reported as on", "no antivirus is reported as on",
                     "the antivirus list could not be read", "Turn on Defender, or another antivirus, in Windows Security"))
     c.append(judged("protection", "definitions", 5, None if not active else any(not p["outOfDate"] for p in active), "its definitions are reported current",
@@ -97,41 +115,69 @@ def risky_ports(post: dict, read: bool) -> dict:
     wide = {p["port"] for p in post.get("ports") or [] if p.get("bind") == "all interfaces" and str(p.get("proto", "")).startswith("tcp")}
     wide |= {p["port"] for p in post.get("published") or [] if not p.get("loopbackOnly") and p.get("proto") == "tcp"}
     risky = sorted(wide & set(posture.SENSITIVE_PORTS))
-    return judged("exposure", "ports", 2, None if not read else not risky, "no sensitive service port listens on all interfaces",
-                  "listening on all interfaces: " + ", ".join(f"tcp/{p} ({posture.SENSITIVE_PORTS[p]})" for p in risky[:6]), "listening ports could not be read",
-                  "Turn the service off, bind it to this machine, or block the port in the firewall")
+    docker_unread = any("published by containers" in str(u) for u in post.get("unreadable") or [])
+    value = False if risky else None if not read or docker_unread else True
+    return judged("exposure", "ports", 2, value, "no sensitive service port listens on all interfaces",
+                  "listening on all interfaces: " + ", ".join(f"tcp/{p} ({posture.SENSITIVE_PORTS[p]})" for p in risky[:6]),
+                  "listening ports, or the ports containers publish, could not be read", "Turn the service off, bind it to this machine, or block the port in the firewall")
 
 
 # ---------------------------------------------------------------- Linux
 
-def linux(post: dict, restart: bool | None) -> tuple[list[dict], list[tuple[int, str]]]:
+def linux_firewall(fw: dict) -> bool | None:
+    """True: a firewall that filters incoming connections is on. False: every manager found is off, or lets everything in. None: not established."""
+    seen: list[bool | None] = []
+    for m in fw.get("managers", []):
+        on = m.get("enabled")
+        if on is False:
+            seen.append(False)
+        elif on and m.get("name") == "ufw":
+            policy = m.get("defaultIncoming")
+            seen.append(True if policy in ("deny", "reject") else False if policy == "allow" else None)
+        elif on and m.get("name") == "firewalld":
+            seen.append(True)
+        else:
+            seen.append(None)   # an active nftables service can hold an empty rule set
+    return True if True in seen else False if seen and all(v is False for v in seen) else None
+
+
+def linux(post: dict, restart: bool | None, restart_built: bool = True) -> tuple[list[dict], list[tuple[int, str]]]:
     c = [unbuilt("updates", "support", 10, "distribution release support"), unbuilt("updates", "current", 15, "pending security updates")]
-    c.append(unbuilt("updates", "restart", 5, "pending restart") if restart is None else
-             judged("updates", "restart", 5, not restart, "no restart is pending", "a restart is pending", "", "Restart the machine"))
+    c.append(judged("updates", "restart", 5, None if restart is None else not restart, "no restart is pending", "a restart is pending",
+                    "whether a restart is pending could not be established", "Restart the machine") if restart_built else unbuilt("updates", "restart", 5, "pending restart"))
     c += [unbuilt("protection", "autoupdates", 10, "automatic security updates"), unbuilt("protection", "mac", 5, "AppArmor or SELinux")]
-    fw = post.get("firewall") or {}
-    states = [m.get("enabled") for m in fw.get("managers", [])]
-    on = True if True in states else False if states and all(v is False for v in states) else None
-    c.append(judged("exposure", "firewall", 7, on, "a host firewall is on", "the host firewall is off", "no firewall state could be read (rules need root)",
-                    "Turn on a host firewall (for example `sudo ufw enable`, after allowing what you need)"))
+    c.append(judged("exposure", "firewall", 7, linux_firewall(post.get("firewall") or {}), "a host firewall that filters incoming connections is on",
+                    "the host firewall is off, or lets every incoming connection in", "no firewall rules could be established (they need root)",
+                    "Turn on a host firewall that denies incoming by default (for example `sudo ufw enable`, after allowing what you need)"))
     ssh = post.get("ssh") or {}
     settings = ssh.get("settings") or {}
     read = None if ssh.get("error") or "installed" not in ssh else True
-    password = settings.get("passwordauthentication", "").lower() == "yes"
-    root = settings.get("permitrootlogin", "").lower() == "yes"
-    c.append(judged("exposure", "remote", 4, None if not read else not (ssh["installed"] and password), "SSH is absent or does not accept passwords", "SSH accepts password logins",
-                    "the SSH settings could not be read", "Set `PasswordAuthentication no` once key login works"))
+    explicit = {str(k).lower() for k in ssh.get("setExplicitly") or []}
+
+    def allows(key: str) -> bool | None:
+        """Does SSH allow this? True when a file that was read says yes (or the default does and every file was read); None when something unread could say otherwise."""
+        if not read:
+            return None
+        if not ssh["installed"]:
+            return False
+        yes = settings.get(key, "").lower() == "yes"
+        if yes and (key in explicit or not ssh.get("unread")):
+            return True
+        return None if ssh.get("unread") or key in (ssh.get("loosened") or []) else False
+    password, root = allows("passwordauthentication"), allows("permitrootlogin")
+    c.append(judged("exposure", "remote", 4, None if password is None else not password, "SSH is absent or does not accept passwords", "SSH accepts password logins",
+                    "the SSH settings could not all be read, or a Match block allows passwords", "Set `PasswordAuthentication no` once key login works"))
     ports_read = bool(post.get("ports")) and not any(str(e).startswith("ports") for e in post.get("errors") or [])
     c.append(risky_ports(post, ports_read))
-    wide = [p for p in post.get("ports") or [] if p.get("bind") == "all interfaces" and p.get("proto") == "tcp"]
-    strays = sorted({f"{p.get('process', '?')} tcp/{p['port']}" for p in wide if p.get("exe") and not p.get("package") and not p.get("where")})
+    wide = [p for p in post.get("ports") or [] if p.get("bind") == "all interfaces" and not (p.get("proto") == "udp" and p.get("port", 0) >= 32768)]
+    strays = sorted({f"{p.get('process', '?')} {p.get('proto')}/{p['port']}" for p in wide if p.get("exe") and not p.get("package") and not p.get("where")})
     hidden = any(not p.get("exe") for p in wide)
     owners = post.get("packageManager") not in (None, "", "none found")
     value = False if strays and owners else None if hidden or not owners or not ports_read else True
     c.append(judged("exposure", "listeners", 2, value, "every listener on all interfaces belongs to a package or container", "no package owns: " + ", ".join(strays[:5]),
                     "the program behind some listeners could not be read as this user", "Find out what each program is; stop it if it is not needed"))
-    c.append(judged("hardening", "rootlogin", 4, None if not read else not (ssh["installed"] and root), "root cannot log in over SSH with a password", "SSH lets root log in with a password",
-                    "the SSH settings could not be read", "Set `PermitRootLogin no`"))
+    c.append(judged("hardening", "rootlogin", 4, None if root is None else not root, "root cannot log in over SSH with a password", "SSH lets root log in with a password",
+                    "the SSH settings could not all be read, or a Match block allows it", "Set `PermitRootLogin no`"))
     c += [unbuilt("hardening", "docker", 4, "accounts with root through Docker"), unbuilt("hardening", "unowned", 4, "running programs no package owns"),
           unbuilt("hardening", "startup", 3, "startup entries")]
     return c, []
@@ -146,7 +192,7 @@ def other_system(name: str) -> tuple[list[dict], list[tuple[int, str]]]:
 def total(checks: list[dict], caps: list[tuple[int, str]]) -> dict:
     checkable = sum(c["points"] for c in checks if c["state"] != "unbuilt")
     confirmed = sum(c["got"] for c in checks)
-    possible = confirmed + sum(c["points"] for c in checks if c["state"] == "unknown")
+    possible = confirmed + sum(c["pending"] for c in checks)
     cap = min([c[0] for c in caps], default=100)
     score = min(confirmed, cap)
     complete = checkable == 100
@@ -177,7 +223,7 @@ def render(r: dict) -> str:
         L.append(f"  {a['title']:<24}{str(a['got']) + '/' + str(a['checkable']):<10}" + ("" if a["checkable"] == a["points"] else f"{a['points'] - a['checkable']} not built"))
     marks = {"pass": "ok", "fail": "LOST", "unknown": "NOT READ"}
     L += ["", "  CHECKS"]
-    L += [f"  [{marks[c['state']]}] {c['got']}/{c['points']}  {c['why']}" for c in r["checks"] if c["state"] != "unbuilt"]
+    L += [f"  [{'PARTLY' if c['state'] == 'unknown' and c['got'] else marks[c['state']]}] {c['got']}/{c['points']}  {c['why']}" for c in r["checks"] if c["state"] != "unbuilt"]
     skipped = [c["why"].split(": not built")[0] for c in r["checks"] if c["state"] == "unbuilt"]
     if skipped:
         L.append("  not built for this system yet: " + "; ".join(skipped))

@@ -85,7 +85,10 @@ def status(osr: dict, today: str) -> dict:
         age = 0
     if age > STALE_AFTER:
         lines.append(f"The update table in this version is {age} days old: upgrade lattice-scan to judge newer updates.")
-    if build == 19045 and not server:   # standard support is over: a build that is not behind has had extended updates; one that is behind may or may not be enrolled
+    stale = age > STALE_AFTER
+    if stale and behind is False:
+        behind = None        # an old table cannot show that a build is not behind
+    if build == 19045 and not server:   # standard support is over: a build shown not behind has had extended updates; otherwise enrollment is not established
         support = "ok" if behind is False else None
     else:
         support = None if not said else "ended" if bad else "ok"

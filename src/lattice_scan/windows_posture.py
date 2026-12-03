@@ -199,7 +199,7 @@ def collect(reg=None, runner=run, progress=lambda s: None, today: str = "") -> d
     unread.append("processes and startup entries (there is no deep scan on Windows yet)")
     progress(f"[posture] {len(ports)} listening sockets read")
     return posture.scrub({"platform": "windows", "scope": "user", "level": "quick", "ports": ports, "portsRead": ports_read,
-                          "firewall": {"readable": True, "managers": managers}, "remoteDesktop": rdp, "defenderRealtime": realtime, "restartPending": restart,
+                          "firewall": {"readable": True, "managers": managers}, "remoteDesktop": rdp, "defenderRealtime": realtime, "restartPending": restart, "restartRead": windows.reboot_read(reg),
                           "antivirus": products, "updates": updates["lines"], "updateStatus": {"behind": updates["behind"], "support": updates["support"]}, "smb1": smb if smb_read else None, "lastUpdateInstalled": installed,
                           "ssh": {"installed": False, "settings": {}}, "services": {"available": False, "units": []}, "observations": obs, "unreadable": unread})
 

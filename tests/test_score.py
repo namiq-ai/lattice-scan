@@ -35,7 +35,7 @@ class Model(unittest.TestCase):
 
     def test_nothing_read_earns_nothing_from_posture(self):
         r = run({}, findings=None)
-        self.assertEqual([c for c in r["checks"] if c["got"] and c["key"] != "restart"], [])
+        self.assertEqual([c for c in r["checks"] if c["got"]], [])
         self.assertEqual(r["label"], "")
         self.assertGreater(r["upTo"], r["score"])
 
@@ -68,7 +68,7 @@ class Model(unittest.TestCase):
             self.assertIn("not proof", text)
 
     def test_linux_readings(self):
-        post = {"firewall": {"managers": [{"name": "ufw", "enabled": False}]}, "ssh": {"installed": True, "settings": {"passwordauthentication": "yes", "permitrootlogin": "yes"}},
+        post = {"firewall": {"managers": [{"name": "ufw", "enabled": False}]}, "ssh": {"installed": True, "settings": {"passwordauthentication": "yes", "permitrootlogin": "yes"}, "setExplicitly": ["passwordauthentication", "permitrootlogin"]},
                 "ports": [{"proto": "tcp", "port": 6379, "bind": "all interfaces", "process": "x", "exe": "/opt/x", "package": None, "where": ""}], "packageManager": "dpkg", "published": []}
         c = {x["key"]: x for x in s.linux(post, True)[0]}
         for k in ("restart", "firewall", "remote", "ports", "listeners", "rootlogin"):
@@ -78,13 +78,74 @@ class Model(unittest.TestCase):
 
 
 class Findings(unittest.TestCase):
-    def test_rows_and_records_become_findings(self):
-        row = lambda cve, result: [cve, "yes", "-", "-", "-", "-", "x", result, "y"]   # noqa: E731
-        known = {"CVE-1": {"status": "open", "impact": {"due": "2000-01-01", "versionCheck": {"verdict": "in-range"}}}, "CVE-3": {"status": "fixed"}}
-        with mock.patch.object(cli, "state", return_value=known):
-            got, unchecked = cli.score_findings([row("CVE-1", "CANDIDATE"), row("CVE-2", "CANDIDATE"), row("CVE-3", "RECORDED"), row("CVE-4", "FIXED"), row("CVE-5", "NOT CHECKED"), row("CVE-6", "unmatch")])
-        self.assertEqual(got, [{"cve": "CVE-1", "verdict": "in-range", "overdue": True}, {"cve": "CVE-2", "verdict": "undetermined", "overdue": False}])
-        self.assertEqual(unchecked, 1)
+    KNOWN = {"CVE-1": {"status": "open", "kind": "kev", "due": "2000-01-01", "impact": {"versionCheck": {"verdict": "in-range"}}},
+             "CVE-2": {"status": "verified", "kind": "kev", "impact": {"versionCheck": {"verdict": "outside-range"}}},
+             "CVE-3": {"status": "fixed", "kind": "kev", "impact": {}},
+             "CVE-4": {"status": "open", "kind": "kev", "impact": {"versionCheck": {"verdict": "outside-range"}}},
+             "CVE-5": {"status": "open", "kind": "kev", "installed": [], "impact": {"installed": ["kernel 6.1"], "versionCheck": {"verdict": "in-range"}}}}
+
+    def test_every_open_or_verified_record_counts(self):
+        with mock.patch.object(cli, "state", return_value=self.KNOWN):
+            got, _, _ = cli.score_findings([])
+        self.assertEqual({f["cve"]: f["verdict"] for f in got}, {"CVE-1": "in-range", "CVE-2": "in-range", "CVE-4": "undetermined", "CVE-5": "undetermined"})
+        self.assertTrue([f for f in got if f["cve"] == "CVE-1"][0]["overdue"])
+
+    def test_this_runs_reading_wins_and_rows_count_what_was_not_compared(self):
+        row = lambda cve, result, why="y": [cve, "yes", "-", "-", "-", "-", "x", result, why]   # noqa: E731
+        with mock.patch.object(cli, "state", return_value={"CVE-1": self.KNOWN["CVE-1"]}):
+            got, unchecked, unread = cli.score_findings([row("CVE-8", "NOT CHECKED"), row("CVE-9", "skipped", "may match; not read: over --max-read 20")],
+                                                        {"CVE-1": {"versionCheck": {"verdict": "outside-range"}}})
+        self.assertEqual((got[0]["verdict"], unchecked, unread), ("outside-range", 1, 1))
+
+
+class Reviewed(unittest.TestCase):
+    def test_uncompared_unread_and_old_data_do_not_earn_full_points(self):
+        c = s.exploited([], not_compared=1)[0][0]
+        self.assertEqual((c["got"], c["pending"], c["state"]), (22, 3, "unknown"))
+        for kw in ({"unread": 2}, {"stale": "saved data was used"}):
+            c = s.exploited([], **kw)[0][0]
+            self.assertEqual((c["got"], c["pending"]), (0, 25), kw)
+
+    def test_unread_ssh_settings_earn_nothing(self):
+        for ssh in ({"installed": True, "settings": {}, "unread": ["/etc/ssh/sshd_config"]},
+                    {"installed": True, "settings": {"passwordauthentication": "no", "permitrootlogin": "no"}, "unread": ["/etc/ssh/sshd_config.d/x.conf"]},
+                    {"installed": True, "settings": {"passwordauthentication": "no", "permitrootlogin": "no"}, "loosened": ["passwordauthentication", "permitrootlogin"]}):
+            c = {x["key"]: x for x in s.linux({"ssh": ssh}, None)[0]}
+            self.assertEqual((c["remote"]["state"], c["rootlogin"]["state"]), ("unknown", "unknown"), ssh)
+
+    def test_ssh_files_are_read_with_tabs_match_blocks_and_blocked_files(self):
+        import os, tempfile
+        from lattice_scan import posture
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/etc/ssh")
+            Path(f"{d}/etc/ssh/sshd_config").write_text("PermitRootLogin\tyes\nPasswordAuthentication=no\nMatch Address 0.0.0.0/0\n  PasswordAuthentication yes\n")
+            out = posture.sshd_config(posture.Host(d, 1000, lambda *a, **k: (1, "")))
+            self.assertEqual((out["settings"]["permitrootlogin"], out["settings"]["passwordauthentication"], out["loosened"]), ("yes", "no", ["passwordauthentication"]))
+            if os.geteuid() != 0:
+                os.chmod(f"{d}/etc/ssh/sshd_config", 0)
+                out = posture.sshd_config(posture.Host(d, 1000, lambda *a, **k: (1, "")))
+                self.assertTrue(out["installed"] and out["unread"])
+
+    def test_firewall_that_lets_everything_in_or_is_unproven(self):
+        for managers, want in (([{"name": "ufw", "enabled": True, "defaultIncoming": "allow"}], False), ([{"name": "ufw", "enabled": True, "defaultIncoming": "deny"}], True),
+                               ([{"name": "ufw", "enabled": False}, {"name": "nftables", "enabled": True}], None), ([{"name": "ufw", "enabled": True}], None), ([], None)):
+            self.assertEqual(s.linux_firewall({"managers": managers}), want, managers)
+
+    def test_udp_listeners_docker_and_restart(self):
+        post = {"ports": [{"proto": "udp", "port": 1900, "bind": "all interfaces", "process": "x", "exe": "/x", "package": None, "where": ""}], "packageManager": "dpkg",
+                "unreadable": ["ports published by containers (docker did not answer this user)"]}
+        c = {x["key"]: x for x in s.linux(post, None)[0]}
+        self.assertEqual((c["listeners"]["state"], c["ports"]["state"], c["restart"]["state"]), ("fail", "unknown", "unknown"))
+        w = {x["key"]: x for x in s.windows({})[0]}
+        self.assertEqual(w["restart"]["state"], "unknown")
+        self.assertEqual(s.windows({"antivirus": [{"name": "A", "state": "unknown", "outOfDate": False}]})[1], [])
+
+    def test_an_old_update_table_earns_no_current_points(self):
+        from lattice_scan import windows_updates as wu
+        for build, ubr in (("19045", 7846), ("26200", 9974)):
+            st = wu.status({"version": f"10.0.{build}.{ubr}", "server": False, "edition": "Professional"}, "2027-08-01")
+            self.assertIsNone(st["behind"])
+        self.assertIsNone(wu.status({"version": "10.0.19045.7846", "server": False}, "2027-08-01")["support"])
 
 
 if __name__ == "__main__":

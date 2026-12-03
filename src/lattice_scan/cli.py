@@ -2867,6 +2867,7 @@ def cmd_run(a) -> int:
             seen.add(cve)
         distribution_verdicts(a, lat, inv, hits + again_hits, rows)
         vendor_build_checks(inv, hits + again_hits, rows, {x["cve"] for x, _, _ in again_hits})
+        RESULT["impacts"] = {x["cve"]: i for x, _, i in hits + again_hits}
     except LatticeError as err:
         write_private(seen_f, json.dumps(sorted(seen)))
         scanlog(f"STOPPED after {read} read, {len(hits)} candidates: {err}")
@@ -3749,6 +3750,7 @@ def cmd_recent(a) -> int:
     progress(f"[recent] {'whole' if a.period == 'all' else a.period} list {feed['from'] or '?'} to {feed['to'] or '?'}: {len(feed['exploited'])} exploited and {len(feed['critical'])} critical ids (CISA catalogue as of {feed['asOf'] or '?'}); "
              f"{len(look)} exploited may match this host, {watch} critical may match")
     a.inv, a.extra_rows, a.extra_detail = inv, rows, details
+    RESULT["feedAsOf"] = feed["asOf"] or ""
     look.sort(key=lambda i: read_order(by_id[i]))
     cap = a.max_read if a.max_read is not None else (200 if KEY else 20)   # the one read cap for every command (AD-3): reads from Lattice, not ids matched here
     unread = look[cap:]
@@ -4329,23 +4331,49 @@ def windows_posture_command(a) -> int:
     return 0
 
 
-def score_findings(rows: list[list[str]]) -> tuple[list[dict], int]:
-    """(open candidates with their verdict and whether CISA's patch date has passed, entries that could not be compared) from the scan's result rows."""
-    known = state()
-    out: dict[str, dict] = {}
-    unchecked = 0
-    for r in rows:
-        cve, result = r[0], r[7]
-        if result in ("NOT CHECKED", "skipped"):
-            unchecked += 1
-        f = known.get(cve)
-        if result not in ("CANDIDATE", "RECORDED") or (f and f["status"] != "open"):
+def score_findings(rows: list[list[str]], fresh: dict | None = None) -> tuple[list[dict], int, int]:
+    """(open findings with their verdict and whether CISA's patch date has passed, entries that could not be compared, possible matches not read).
+
+    Every open or verified record counts, whether or not today's list held it. This run's own reading wins over the stored one; a finding not read again that was
+    stored outside the range is undetermined, because the software may have changed since. A verified finding is affected: a person said so."""
+    unchecked = sum(1 for r in rows if r[7] == "NOT CHECKED")
+    unread = sum(1 for r in rows if r[7] in ("skipped", "not read") and "may match" in str(r[8]))
+    out = []
+    for cve, f in state().items():
+        if f.get("kind", "kev") != "kev" or f["status"] not in ("open", "verified"):
             continue
-        imp = (f or {}).get("impact") or {}
+        new = (fresh or {}).get(cve)
+        imp = new or f.get("impact") or {}
         verdict = (imp.get("versionCheck") or {}).get("verdict")
-        out[cve] = {"cve": cve, "verdict": verdict if verdict in ("in-range", "outside-range", "lead") else "undetermined",
-                    "overdue": str(imp.get("due") or "9999") < TODAY}
-    return list(out.values()), unchecked
+        if f["status"] == "verified":
+            verdict = "in-range"
+        elif (refine(imp) or ("",))[0] in ("LIKELY FIXED", "VERIFY") or verdict not in ("in-range", "outside-range", "lead") or (verdict == "outside-range" and not new):
+            verdict = "undetermined"
+        due = str(imp.get("due") or f.get("due") or "")
+        out.append({"cve": cve, "verdict": verdict, "overdue": bool(due) and due < TODAY})
+    return out, unchecked, unread
+
+
+def score_stale() -> str:
+    """Why this run's data cannot show a machine is clear: it was answered from saved data, or CISA's list is old. "" when neither."""
+    if SAVED_USED:
+        return f"saved data from {saved_date(min(SAVED_USED.values()))} was used, because there was no connection"
+    as_of = str(((IDENTITY or {}).get("list") or {}).get("exploitedAsOf") or RESULT.get("feedAsOf") or "")
+    try:
+        age = (dt.date.fromisoformat(TODAY) - dt.date.fromisoformat(str(RESULT.get("feedAsOf") or as_of)[:10])).days
+    except ValueError:
+        return ""
+    return f"the CISA list read is {age} days old" if age > 14 else ""
+
+
+def linux_restart() -> tuple[bool | None, bool]:
+    """(a restart is pending, whether this is built for this system). A missing flag means "none" only where something is installed that writes it."""
+    if not Path("/var/lib/dpkg").is_dir():
+        return None, False
+    if Path("/var/run/reboot-required").exists():
+        return True, True
+    writers = ("/usr/share/update-notifier/notify-reboot-required", "/etc/kernel/postinst.d/unattended-upgrades", "/etc/kernel/postinst.d/zz-update-notifier")
+    return (False if any(Path(w).exists() for w in writers) else None), True
 
 
 def cmd_score(a, scan_args) -> int:
@@ -4362,8 +4390,9 @@ def cmd_score(a, scan_args) -> int:
             print(f"stopped: {err}", file=sys.stderr)
             rc = 3
     scanned = buf.getvalue()
-    findings, unchecked = (None, 0) if rc not in (0, 1) else score_findings(RESULT.get("RESULT BY CVE", []) + RESULT.get(EARLIER_TITLE, []))
-    checks, caps = score.exploited(findings, unchecked)
+    findings, unchecked, unread = (None, 0, 0) if rc not in (0, 1) else score_findings(RESULT.get("RESULT BY CVE", []), RESULT.get("impacts"))
+    stale, offline = ("", "") if findings is None else (score_stale(), offline_banner())
+    checks, caps = score.exploited(findings, unchecked, unread, stale)
     post, shown = None, ""
     try:
         if sys.platform == "win32":
@@ -4373,9 +4402,7 @@ def cmd_score(a, scan_args) -> int:
             shown = windows_posture.render(post)
         elif sys.platform.startswith("linux"):
             post = posture.collect()
-            flag = Path("/var/run/reboot-required")
-            restart = flag.exists() if Path("/var/lib/dpkg").is_dir() else None
-            more = score.linux(post, restart)
+            more = score.linux(post, *linux_restart())
             shown = posture.render(post)
         else:
             more = score.other_system("macOS" if sys.platform == "darwin" else sys.platform)
@@ -4392,6 +4419,8 @@ def cmd_score(a, scan_args) -> int:
         print(scanned)
         print(shown)
         print()
+    if offline:
+        print(offline)
     print(score.render(result))
     if not a.details:
         print(f"\nFull scan and posture text: {command()} score --details")
