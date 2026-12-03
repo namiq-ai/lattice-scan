@@ -2,6 +2,8 @@
 
 ## 1.2.0 — 2026-12-03
 
+- `score` reads the findings already open in your records again, within the run's read cap, so it judges what is installed now. A new reading clears a finding only when it covers everything the finding was ever recorded with.
+- Ubuntu: upgrades deferred by phasing no longer leave pending security updates unestablished, unless the security source holds a newer version of one of them, which is then counted as waiting.
 - New: hardening checks in `posture` and `score`: User Account Control, administrator use, startup entries, programs outside Windows and VPN programs listening, connected network type and inbound allow rules (Windows); root through Docker or LXD, running programs no package owns and things set to start by themselves (Linux); launch agents and daemons (macOS). Lists a tool cannot judge are accepted by a person with `score --accept`.
 
 - New: `posture` and `score` work on macOS: release and updates, Gatekeeper, System Integrity Protection, firewall, listening TCP ports, remote access, FileVault, automatic login and administrator use, read without sudo. Unreadable items are listed, never shown as on.

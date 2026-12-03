@@ -26,6 +26,7 @@ class Linux(unittest.TestCase):
         self.sim, self.rc, self.timer, self.arch = DONE, 0, "enabled\n", "amd64"
         self.auto = 'APT::Periodic::Unattended-Upgrade "1";\nAPT::Periodic::Update-Package-Lists "1";\nUnattended-Upgrade::Allowed-Origins:: "${distro_id}:${distro_codename}-security";\n'
         self.release_conf = ""
+        self.policy, self.newer = {}, set()
         self.write("/etc/os-release", 'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\nPRETTY_NAME="Ubuntu 26.04"\n')
         self.write("/usr/share/distro-info/ubuntu.csv", TABLE)
         self.write("/usr/share/distro-info/debian.csv", DEBIAN)
@@ -43,6 +44,10 @@ class Linux(unittest.TestCase):
                 return self.rc, self.sim
             if cmd[0] == "apt-config":
                 return 0, self.release_conf if cmd[-1] == "APT::Default-Release" else self.auto
+            if cmd[0] == "apt-cache":
+                return 0, self.policy.get(cmd[-1], "")
+            if cmd[:2] == ["dpkg", "--compare-versions"]:
+                return (0 if cmd[2] in self.newer else 1), ""
             if cmd[0] == "dpkg":
                 return 0, self.arch
             return 0, self.timer
@@ -93,6 +98,32 @@ class Linux(unittest.TestCase):
         os.remove(self.d / SECURITY.lstrip("/"))
         self.write("/var/lib/apt/lists/download.example.org_repositories_security:_x_InRelease", "")
         self.assertIsNone(u.pending(self.host(), now)["security"])
+
+    def phasing(self, held=1, security="1.0-1"):
+        self.sim = f"The following upgrades have been deferred due to phasing:\n  libp\nThe following packages will be upgraded:\n0 upgraded, 0 newly installed, 0 to remove and {held} not upgraded.\n"
+        row = lambda v, suite: f"        500 http://archive.example.org/ubuntu {suite}/main arm64 Packages\n"   # noqa: E731
+        self.policy["libp"] = ("libp:\n  Installed: 1.0-1\n  Candidate: 2.0\n  Version table:\n     2.0 500 (phased 10%)\n" + row("2.0", "resolute-updates")
+                               + (f"     {security} 500\n" + row(security, "resolute-security") if security != "1.0-1" else "")
+                               + " *** 1.0-1 500\n" + row("1.0-1", "resolute") + "        100 /var/lib/dpkg/status\n")
+
+    def test_a_phased_upgrade_does_not_hide_the_rest(self):
+        now = time.time()
+        self.phasing()
+        p = u.pending(self.host(), now)
+        self.assertEqual((p["security"], p["phased"]), (0, 1), p)
+        self.phasing(security="1.5")
+        self.newer = {"1.5"}
+        self.assertEqual(u.pending(self.host(), now)["names"], ["libp"])      # a security version behind a phased one is waiting
+        self.newer = set()
+        self.assertEqual(u.pending(self.host(), now)["security"], 0)
+        self.phasing(held=2)
+        self.assertIsNone(u.pending(self.host(), now)["security"])            # something else is held back too
+        self.phasing()
+        self.policy["libp"] = ""
+        self.assertIsNone(u.pending(self.host(), now)["security"])            # its sources could not be read
+        self.phasing()
+        self.write("/etc/os-release", 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=resolute\n')
+        self.assertIsNone(u.pending(self.host(), now)["security"])            # phasing is accepted for Ubuntu only
 
     def test_a_high_pin_or_an_old_security_list_is_not_proof(self):
         now = time.time()
