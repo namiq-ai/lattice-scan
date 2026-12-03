@@ -4427,6 +4427,7 @@ def score_reread(scan_args) -> dict:
     if not ids:
         return read
     progress(f"[score] reading {len(ids)} finding(s) already open again ...")
+    print(f"\nREAD AGAIN FOR THE SCORE: {', '.join(ids)}. These were open before this run; where the text above says they were not read, this reading is newer.\n")
     a = _ap.Namespace(**vars(scan_args))
     a.cve, a.cve_file, a.discover, a.refresh, a.again, a.keep_order, a.extra_rows, a.extra_detail = ids, None, False, False, False, True, [], []
     try:
